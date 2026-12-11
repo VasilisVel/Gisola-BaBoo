@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 
 #    Copyright (C) 2021 Triantafyllis Nikolaos
+#    Copyright (C) 2026 Velentzas Vasilis (Gisola-BaBoo modifications)
 
-#    This file is part of Gisola.
+#    This file is part of Gisola-BaBoo, which is based on Gisola.
 
 #    Gisola is free software: you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by
@@ -81,9 +82,9 @@ def getInventory(save=True):
 
             except Exception as e:
                 if e.__class__.__name__=='FDSNNoDataException':
-                    config.logger.info('Could not retrieve inventory from FDSNWS host '+service[1])
+                    config.logger.warning('Could not retrieve inventory from FDSNWS host '+service[1])
                 else:
-                    config.logger.info(e)
+                    config.logger.warning('Inventory request to {} failed: {}'.format(service[1], e))
                 _inv=Inventory()
                 pass
 
@@ -96,7 +97,7 @@ def getInventory(save=True):
                      maxradius=kilometers2degrees(maxdist))
 
             except:
-                config.logger.info('Could not load Inventory file '+service[1])
+                config.logger.warning('Could not load Inventory file '+service[1])
                 _inv=Inventory()
                 pass
 

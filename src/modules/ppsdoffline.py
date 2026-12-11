@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 
 #    Copyright (C) 2021 Triantafyllis Nikolaos
+#    Copyright (C) 2026 Velentzas Vasilis (Gisola-BaBoo modifications)
 
-#    This file is part of Gisola.
+#    This file is part of Gisola-BaBoo, which is based on Gisola.
 
 #    Gisola is free software: you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by

@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 
 #    Copyright (C) 2021 Triantafyllis Nikolaos
+#    Copyright (C) 2026 Velentzas Vasilis (Gisola-BaBoo modifications)
 
-#    This file is part of Gisola.
+#    This file is part of Gisola-BaBoo, which is based on Gisola.
 
 #    Gisola is free software: you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by
@@ -25,7 +26,7 @@
 import os as _os
 _os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
 
-import math, os, os.path, operator
+import math, os, os.path, operator, re
 from scipy.fft import irfft
 import numpy as np, multiprocessing
 from collections import OrderedDict
@@ -34,7 +35,7 @@ from pathlib import Path
 from obspy.geodetics.base import gps2dist_azimuth # for fast run: sudo -H pip3 install geographiclib
 from obspy.core.event.source import FocalMechanism,  MomentTensor, NodalPlanes, \
                                     NodalPlane, PrincipalAxes, Axis, Tensor
-from obspy.core.event.base import WaveformStreamID, DataUsed, CreationInfo
+from obspy.core.event.base import WaveformStreamID, DataUsed, CreationInfo, QuantityError
 from obspy import read, UTCDateTime
 from obspy.core.event.event import Event
 from obspy.core.event.origin import Origin, OriginQuality
@@ -278,9 +279,9 @@ if _CUDA_AVAILABLE:
                                R, L, A, g, y, x, vr_all[i, k], mech_all[i, k])
 
     @cuda.jit(cache=True)
-    def _pre_Rt_kernel(G, k0, Rt):
-        """Rt[k, c] = G_kc^T G_kc (whole trace, unshifted) for grid points k0 + k.
-        One thread per (point k, trace c, upper-triangle entry a <= b)."""
+    def _pre_Rt_kernel(G, first, k0, Rt):
+        """Rt[k, c] = G^T G (unshifted) over the traces first[c] .. first[c+1]-1 of group c,
+        for grid points k0 + k. One thread per (point k, group c, upper-triangle entry a <= b)."""
         gid   = cuda.grid(1)
         n_src = Rt.shape[0]
         n_tr  = Rt.shape[1]
@@ -298,17 +299,17 @@ if _CUDA_AVAILABLE:
             a += 1
         b = a + e
         kg   = k0 + k
-        base = c * 1024
         acc = 0.0
-        for t in range(1024):
-            acc += G[kg, base + t, a] * G[kg, base + t, b]
+        for t in range(first[c] * 1024, first[c + 1] * 1024):
+            acc += G[kg, t, a] * G[kg, t, b]
         Rt[k, c, a, b] = acc
         Rt[k, c, b, a] = acc
 
     @cuda.jit(cache=True)
-    def _pre_Ct_kernel(G, obs_data, shifts_array, k0, Ct):
-        """Ct[k, si, c] = sum_t G_kc(t - s) d_c(t) over the window of shift s, for grid
-        points k0 + k. One thread per (point k, trace c, shift si): neighbouring threads
+    def _pre_Ct_kernel(G, obs_data, shifts_array, first, k0, Ct):
+        """Ct[k, si, c] = sum_t G(t - s) d(t) over the window of shift s, summed over the
+        traces of group c, for grid
+        points k0 + k. One thread per (point k, group c, shift si): neighbouring threads
         are neighbouring shifts, so they read neighbouring rows of G (coalesced)."""
         gid  = cuda.grid(1)
         n_src, n_sh, n_tr, nc = Ct.shape
@@ -322,30 +323,32 @@ if _CUDA_AVAILABLE:
         t_start = 0 if s < 0 else s
         t_end   = 1024 if s >= 0 else 1024 + s
         kg   = k0 + k
-        base = c * 1024
         g = cuda.local.array(6, dtype=float64)
         for n in range(nc):
             g[n] = 0.0
-        for t in range(t_start, t_end):
-            val = obs_data[base + t]
-            for n in range(nc):
-                g[n] += G[kg, base + t - s, n] * val
+        for tr in range(first[c], first[c + 1]):
+            base = tr * 1024
+            for t in range(t_start, t_end):
+                val = obs_data[base + t]
+                for n in range(nc):
+                    g[n] += G[kg, base + t - s, n] * val
         for n in range(nc):
             Ct[k, si, c, n] = g[n]
 
-    def _precompute_gpu(G_d, obs_d, shifts_d, k0, n, n_tr, nc, n_sh):
+    def _precompute_gpu(G_d, obs_d, shifts_d, first_d, k0, n, n_tr, nc, n_sh):
         """Device arrays Rt (n, n_tr, nc, nc) and Ct (n, n_sh, n_tr, nc) of grid points
-        k0 .. k0+n-1 of the device array G_d."""
+        k0 .. k0+n-1 of the device array G_d; n_tr groups of traces, bounds first_d."""
         threads = 128
         Rt_d = cuda.device_array((n, n_tr, nc, nc), dtype=np.float64)
         Ct_d = cuda.device_array((n, n_sh, n_tr, nc), dtype=np.float64)
         nt = n * n_tr * (nc * (nc + 1) // 2)
-        _pre_Rt_kernel[(nt + threads - 1) // threads, threads](G_d, k0, Rt_d)
+        _pre_Rt_kernel[(nt + threads - 1) // threads, threads](G_d, first_d, k0, Rt_d)
         nt = n * n_tr * n_sh
-        _pre_Ct_kernel[(nt + threads - 1) // threads, threads](G_d, obs_d, shifts_d, k0, Ct_d)
+        _pre_Ct_kernel[(nt + threads - 1) // threads, threads](G_d, obs_d, shifts_d, first_d,
+                                                              k0, Ct_d)
         return Rt_d, Ct_d
 
-    def _bootstrap_precompute_gpu(G, obs_data, shifts_array):
+    def _bootstrap_precompute_gpu(G, obs_data, shifts_array, first):
         """bootstrap_precompute() on the GPU: device Rt, Ct and host dd (_trace_power,
         the same helper as the CPU path)."""
         n_src, n_total, nc = G.shape
@@ -353,11 +356,12 @@ if _CUDA_AVAILABLE:
         G_d      = cuda.to_device(np.ascontiguousarray(G, dtype=np.float64))
         obs_d    = cuda.to_device(np.ascontiguousarray(obs_data, dtype=np.float64))
         shifts_d = cuda.to_device(np.ascontiguousarray(shifts_array, dtype=np.int64))
-        Rt_d, Ct_d = _precompute_gpu(G_d, obs_d, shifts_d, 0, n_src, n_tr, nc,
+        first_d  = cuda.to_device(first)
+        Rt_d, Ct_d = _precompute_gpu(G_d, obs_d, shifts_d, first_d, 0, n_src, len(first) - 1, nc,
                                      shifts_array.shape[0])
         cuda.synchronize()
         del G_d
-        return Rt_d, Ct_d, _trace_power(obs_data, n_tr)
+        return Rt_d, Ct_d, np.add.reduceat(_trace_power(obs_data, n_tr), first[:-1])
 
     def compute_inversion_numbaGpu(G, obs_data, Dt, shifts_array, num_stations,
                                    mem_budget=1 << 30):
@@ -378,6 +382,7 @@ if _CUDA_AVAILABLE:
         obs_d    = cuda.to_device(np.ascontiguousarray(obs_data, dtype=np.float64))
         shifts_d = cuda.to_device(np.ascontiguousarray(shifts_array, dtype=np.int64))
         W_d      = cuda.to_device(np.ones((1, n_tr)))
+        first_d  = cuda.to_device(np.arange(n_tr + 1, dtype=np.int64))   # every trace on its own
         rr_d     = cuda.to_device(np.array([rr]))
 
         vr_mat   = np.empty((n_src, n_sh))
@@ -387,7 +392,7 @@ if _CUDA_AVAILABLE:
         chunk    = max(1, min(n_src, mem_budget // per_src))
         for k0 in range(0, n_src, chunk):
             n = min(chunk, n_src - k0)
-            Rt_d, Ct_d = _precompute_gpu(G_d, obs_d, shifts_d, k0, n, n_tr, nc, n_sh)
+            Rt_d, Ct_d = _precompute_gpu(G_d, obs_d, shifts_d, first_d, k0, n, n_tr, nc, n_sh)
             vr_d   = cuda.device_array((1, n, n_sh), dtype=np.float64)
             mech_d = cuda.device_array((1, n, n_sh, nc), dtype=np.float64)
             _bootstrap_combine_kernel[(n + threads - 1) // threads, threads](
@@ -528,19 +533,8 @@ def cart2earth(lat,lon,x,y):
         return (lon2_deg, lat2_deg)
 
     dist=math.sqrt(x**2+y**2)*1000
-    try:
-        if x==0 and y==0:
-            azm=0
-        elif y>=0 and x>=0:
-            azm=math.atan(x/y)
-        elif y<0 and x>=0:
-            azm=180-math.atan(x/abs(y))
-        elif y<=0 and x<=0:
-            azm=180+math.atan(abs(x)/abs(y))
-        elif y>0 and x<0:
-            azm=270+math.atan(abs(y)/abs(x))
-    except ZeroDivisionError:
-        azm=90 if x>0 else -90
+    # grid x = North, y = East (as station.dat and AXITRA); bearing from North
+    azm=math.degrees(math.atan2(y, x))
 
     lon2,lat2=destination((lon,lat), dist, azm)
     return round(lat2, 4), round(lon2, 4)
@@ -822,7 +816,8 @@ def calculateGreens():
                                     os.path.join('grdat', grdat),
                                     os.path.join('sources', grid, source),
                                     os.path.join('greens', grhes))
-                    jobs.append((grhes, command))
+                    jobs.append((grhes, command, os.path.join('grdat', grdat),
+                                 os.path.join('sources', grid, source)))
 
     # the runs are executed one after the other; AXITRA itself is parallel over
     # frequencies (OpenMP) and uses the cores this program may use
@@ -831,7 +826,7 @@ def calculateGreens():
         env['OMP_NUM_THREADS'] = str(max(1, config.n_cores()))
 
     def _run(job):
-        grhes, command = job
+        grhes, command = job[:2]
         try:
             proc=subprocess.Popen(command, cwd=config.workdir, \
             shell=True, universal_newlines=True,stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -841,13 +836,34 @@ def calculateGreens():
         except Exception as e:
             return grhes, None, None, e
 
+    with open(os.path.join(config.workdir, 'station.dat')) as _f:
+        nr = sum(1 for line in _f if line.strip())
+
     for job in jobs:
         grhes, out, err, e = _run(job)
-        if e is not None:
-            config.logger.info('It could not create {}'.format(grhes))
-            continue
-        config.logger.info(err)
-        config.logger.info(out)
+        config.logger.info(out if e is None else e)
+        # a missing or short batch must stop the event: the inversion would join only
+        # the files that exist and give each source the position of another one
+        _check_green_file(job, nr, out if e is None else e)
+
+
+def _check_green_file(job, nr, output):
+    """Stop unless the AXITRA run wrote all the sources of its batch."""
+    grhes, _, grdat, source = job
+    with open(os.path.join(config.workdir, grdat)) as _f:
+        nfreq = int(re.search(r'nfreq=(\d+)', _f.read()).group(1))
+    with open(os.path.join(config.workdir, source)) as _f:
+        n_sources = sum(1 for line in _f if line.strip())
+    expected = 104 * 3 * nfreq * nr * n_sources     # record size of _hes_n_sources
+    path = os.path.join(config.greendir, grhes)
+    size = os.path.getsize(path) if os.path.isfile(path) else None
+    if size != expected:
+        msg = ("Green's functions failed: {} is {} (expected {} bytes). Check that {} is compiled "
+               "(make) and the free memory and disk space. AXITRA output: {}").format(
+               grhes, 'missing' if size is None else '{} bytes'.format(size), expected,
+               config.cfg['Green']['ExePath'], str(output).strip()[-300:] or 'none')
+        print('[ERROR] ' + msg, flush=True)
+        raise RuntimeError(msg)
  
 def createInpinv():
     """
@@ -863,7 +879,8 @@ def createInpinv():
 
 def createAllstat():
     """
-    Creating Inversions configuration files (inpinv)
+    Creating the station files (allstat): which stations and components are
+    used, and the frequency band
     """
     # create respective source dir
     os.makedirs(config.allstatdir)
@@ -891,16 +908,15 @@ def createAllstat():
                 text+='{} {} {} {} {} {}\n'.format(sta[4], 0, \
                       0, 0, 0, ' '.join(map(str, rule)))
 
-
-            with open(os.path.join(config.allstatdir, \
-            'allstat'+str(i)+'.dat'), 'w') as _:
-                _.write(text[:-1])
+        with open(os.path.join(config.allstatdir, \
+        'allstat'+str(i)+'.dat'), 'w') as _:
+            _.write(text[:-1])
 
 def createRaw():
     """
-    Creates raw file of data; contains 4 columns: time, N, E, Z data
-    if there's less than 3 components data, it fills with ajacent data
-    (dummy data) in order ISOLA to work
+    Creates one raw data file per station with 4 columns: time, N, E, Z.
+    A missing component (or station) is filled with zeros; allstat marks
+    it as unused.
     """
     # create respective source dir
     os.makedirs(config.rawdir)
@@ -908,10 +924,6 @@ def createRaw():
     # read all stations from station.dat file
     with open(os.path.join(config.workdir,'station.dat'), 'r') as _:
         stations=_.readlines()
-
-    # break sts in unique triplets
-    sts=list(set([(tr.stats.station, tr.stats.location, \
-    tr.stats.channel[:-1]) for tr in config.st])) 
 
     # create rawfiles for each accepted tl
     for i,tl in enumerate(config.windowRules):
@@ -1189,68 +1201,6 @@ def silsub(moment_tensors):
     )
 
 
-def load_hes_optimized(file_path, nfreq, nr):
-
-    # Initialize Byte info to read .hes files
-    BYTES_PER_COMPLEX = 16
-    RECORDS_PER_BLOCK = 3
-    CHANNELS_PER_RECORD = 6
-    MARKER_SIZE = 4
-
-    # 1. Read the entire file as bytes
-    with open(file_path, "rb") as f:
-        raw_data = f.read()
-    
-    # 2. Convert to a 1D array of uint8 or similar to handle byte-offsets
-    # Alternatively, if markers are consistent, we can calculate the total block size
-    # Total size of one "set" of 18 channels:
-    # (Marker + 6*Complex + Marker) * 3
-    single_record_full_size = MARKER_SIZE + (CHANNELS_PER_RECORD * BYTES_PER_COMPLEX) + MARKER_SIZE
-    total_set_size = single_record_full_size * RECORDS_PER_BLOCK
-    
-   
-    # Calculate how many bytes to skip to get to the next record's data
-    dt = np.dtype([
-        ('m1', 'i4'), 
-        ('data', 'c16', (6,)), 
-        ('m2', 'i4')
-    ])
-    
-    # View the whole file as a series of Fortran records
-    # This happens at C-speed, no Python loops!
-    clean_view = np.frombuffer(raw_data, dtype=dt)['data'] # Shape: (N_total_records, 6)
-    
-    # =====================================================
-    # AUTO-DETECT NUMBER OF SOURCES
-    # =====================================================
-
-    components = 6
-
-    expected_per_source = nfreq * nr * RECORDS_PER_BLOCK
-
-    total_records = clean_view.shape[0]
-
-    if total_records % expected_per_source != 0:
-        raise ValueError(
-            f"Invalid HES file structure:\n"
-            f"{total_records=} not divisible by "
-            f"{expected_per_source=}"
-        )
-
-    ns_actual = total_records // expected_per_source
-
-    # 4. Reshape and Reorganize
-    # Current shape of clean_view: (ns * nfreq * nr * 3, 6)
-    # We want to group the '3' records into the 18 channels
-    reorganized = clean_view.reshape(ns_actual, nfreq, nr, 3, 6)
-    
-    # Transpose to your desired shape: (nfreq, channels, nr, ns)
-    # The '3' and '6' combine to form the 18 channels
-    final_data = reorganized.transpose(1, 3, 4, 2, 0).reshape(nfreq, 18, nr, ns_actual)
-    
-    return final_data
-
-
 def _hes_n_sources(file_path, nfreq, nr):
     """Number of sources in a .hes file, from its size (104-byte records:
     marker + 6 complex values + marker; 3 records per frequency and station)."""
@@ -1264,8 +1214,7 @@ def _hes_n_sources(file_path, nfreq, nr):
 
 def load_hes_into(file_path, nfreq, nr, out5):
     """Read a .hes file straight into out5, a (nfreq, 3, 6, nr, ns) view of the
-    final U_all array: the same values as load_hes_optimized, without the
-    intermediate (nfreq, 18, nr, ns) copy."""
+    final U_all array, without an intermediate (nfreq, 18, nr, ns) copy."""
     dt = np.dtype([('m1', 'i4'), ('data', 'c16', (6,)), ('m2', 'i4')])
     with open(file_path, 'rb') as f:
         raw_data = f.read()
@@ -1627,38 +1576,46 @@ def _inversion_summary(vr_mat, mech_mat, R, shifts_array):
 
 
 @njit(parallel=True, fastmath=True, cache=True)
-def bootstrap_precompute(G, obs_data, shifts_array):
-    """Weight-free per-trace sums of the bootstrap normal equations, computed once
-    for all perturbations:
+def bootstrap_precompute(G, obs_data, shifts_array, first, points):
+    """Weight-free sums of the bootstrap normal equations, computed once for all
+    perturbations. They are kept per group c of traces (a station: its used components
+    share one weight); group c holds the traces first[c] .. first[c+1]-1:
         Rt[k, c]     = G_kc^T G_kc over the whole trace c (unshifted, as ISOLA's ELEMAT)
         Ct[k, si, c] = sum_t G_kc(t - s) d_c(t) over the window of shift s
         dd[c]        = sum_t d_c(t)^2
     A perturbation with trace weights w_c then has R_k = sum_c w_c Rt[k, c],
     g_k(s) = sum_c w_c Ct[k, s, c] and d^T W d = sum_c w_c dd[c] - the weighted
     sums over all samples, grouped per trace (exact up to rounding)."""
-    n_sources, n_total, n_comp = G.shape
-    n_traces = n_total // 1024
+    # only the grid points listed in points are used; they are read straight from G
+    n_total, n_comp = G.shape[1], G.shape[2]
+    n_sources = points.shape[0]
+    n_groups = first.shape[0] - 1
     n_shifts = shifts_array.shape[0]
-    Rt = np.zeros((n_sources, n_traces, n_comp, n_comp))
-    Ct = np.zeros((n_sources, n_shifts, n_traces, n_comp))
-    dd = _trace_power(obs_data, n_traces)
+    Rt = np.zeros((n_sources, n_groups, n_comp, n_comp))
+    Ct = np.zeros((n_sources, n_shifts, n_groups, n_comp))
+    dd_trace = _trace_power(obs_data, n_total // 1024)
+    dd = np.zeros(n_groups)
+    for c in range(n_groups):
+        for tr in range(first[c], first[c + 1]):
+            dd[c] += dd_trace[tr]
     for k in prange(n_sources):
-        Gk = G[k]
-        for c in range(n_traces):
-            base = c * 1024
-            for t in range(1024):
-                for a in range(n_comp):
-                    ga = Gk[base + t, a]
-                    for b in range(n_comp):
-                        Rt[k, c, a, b] += ga * Gk[base + t, b]
-            for si in range(n_shifts):
-                s = shifts_array[si]
-                t_start = 0 if s < 0 else s
-                t_end = 1024 if s >= 0 else 1024 + s
-                for t in range(t_start, t_end):
-                    val = obs_data[base + t]
-                    for n in range(n_comp):
-                        Ct[k, si, c, n] += Gk[base + t - s, n] * val
+        Gk = G[points[k]]
+        for c in range(n_groups):
+            for tr in range(first[c], first[c + 1]):
+                base = tr * 1024
+                for t in range(1024):
+                    for a in range(n_comp):
+                        ga = Gk[base + t, a]
+                        for b in range(n_comp):
+                            Rt[k, c, a, b] += ga * Gk[base + t, b]
+                for si in range(n_shifts):
+                    s = shifts_array[si]
+                    t_start = 0 if s < 0 else s
+                    t_end = 1024 if s >= 0 else 1024 + s
+                    for t in range(t_start, t_end):
+                        val = obs_data[base + t]
+                        for n in range(n_comp):
+                            Ct[k, si, c, n] += Gk[base + t - s, n] * val
     return Rt, Ct, dd
 
 
@@ -1690,9 +1647,11 @@ def bootstrap_combine_all(Rt, Ct, Wc, rr, scale, MULTIP):
 
 
 def _bootstrap_members(Gboot, Dobs, Wc, Dt, shifts_array, Coords, n_keep, use_gpu,
-                       mem_budget=1 << 30):
-    """Bootstrap iterations with trace weights Wc (n_iter, n_traces), CPU or GPU:
-    the weight-free per-trace sums are computed once (bootstrap_precompute on the CPU,
+                       mem_budget=1 << 30, first=None, points=None):
+    """Bootstrap iterations with weights Wc (n_iter, n_groups), CPU or GPU. first gives
+    the groups of traces that share a weight (group c = traces first[c] .. first[c+1]-1,
+    one group per station); without it every trace has its own weight.
+    The weight-free sums per group are computed once (bootstrap_precompute on the CPU,
     _bootstrap_precompute_gpu on the GPU),
     the perturbations are combined with them in one parallel call per batch
     (bootstrap_combine_all on the CPU, _bootstrap_combine_kernel on the GPU - the same
@@ -1700,12 +1659,21 @@ def _bootstrap_members(Gboot, Dobs, Wc, Dt, shifts_array, Coords, n_keep, use_gp
     host. Batches keep the per-pair VR/MT arrays within mem_budget bytes.
     Returns one _select_top_pairs() tuple per iteration."""
     MULTIP = 1e20
-    n_sources, n_total, n_comp = Gboot.shape
+    n_total, n_comp = Gboot.shape[1], Gboot.shape[2]
+    if points is None:                          # all grid points of Gboot
+        points = np.arange(Gboot.shape[0])
+    points = np.ascontiguousarray(points, dtype=np.int64)
+    n_sources = points.shape[0]
     n_shifts = shifts_array.shape[0]
+    if first is None:
+        first = np.arange(n_total // 1024 + 1)
+    first = np.ascontiguousarray(first, dtype=np.int64)
     if use_gpu:
-        Rt, Ct, dd = _bootstrap_precompute_gpu(Gboot, Dobs, shifts_array)   # device Rt, Ct
+        # the GPU gets only the points it needs (less data on the graphics card)
+        Rt, Ct, dd = _bootstrap_precompute_gpu(np.ascontiguousarray(Gboot[points]), Dobs,
+                                               shifts_array, first)                 # device Rt, Ct
     else:
-        Rt, Ct, dd = bootstrap_precompute(Gboot, Dobs, shifts_array)
+        Rt, Ct, dd = bootstrap_precompute(Gboot, Dobs, shifts_array, first, points)
     Wc = np.ascontiguousarray(Wc, dtype=np.float64)
     rr = (Wc @ dd) * Dt                                 # Dt d^T W d per perturbation
     scale = Dt * MULTIP
@@ -1786,7 +1754,7 @@ def initialize_inversion(job, config):
                 aw = float(line.split("=")[1])
 
     # =========================================================
-    # 3. Load waveform data (Dobs)
+    # 4. Load waveform data (Dobs)
     # =========================================================
     # Read from allstat file F1 F4. Compute the normalized frequencies
     Dt = tl/1024 # Dt to use ro resampling
@@ -1851,7 +1819,7 @@ def initialize_inversion(job, config):
     Dobs = np.concatenate(ordered_signals)
 
     # =========================================================
-    # 4. Build removeIdx mask
+    # 5. Build removeIdx mask
     # =========================================================
     removeIdx = []
 
@@ -1868,7 +1836,7 @@ def initialize_inversion(job, config):
         removeIdx = np.array([], dtype=int)
 
     # =========================================================
-    # 5. Read inpinv - Create Timeshifts
+    # 6. Read inpinv - Create Timeshifts
     # =========================================================
     inpinvPath = Path(job["inpinv"])
 
@@ -1878,7 +1846,7 @@ def initialize_inversion(job, config):
     Timeshifts = np.arange(tmin,tmax + 1,tstep).astype(int)
 
     # =========================================================
-    # 6. Attenuation correction
+    # 7. Attenuation correction
     # =========================================================
     NFFT = 1024
 
@@ -1960,10 +1928,26 @@ def _hammer_xy(gamma_deg, delta_deg):
             np.sqrt(2.0) * np.sin(d) / den)
 
 
-def _lune_plot(M_all, VR, mean_M, best_M, outpath):
+def _source_type_canvas():
+    """Figure of the Hudson and lune diagrams: the same size for both."""
+    fig = plt.figure(figsize=(12, 6.9))
+    return fig, fig.add_axes([0.06, 0.03, 0.82, 0.83])
+
+
+def _source_type_save(fig, name, n, outpath):
+    fig.suptitle('Source Type: %s Plot\nBootstrap Ensemble, N = %d' % (name, n),
+                 fontsize=17, fontweight='bold')
+    fig.savefig(outpath, dpi=150)      # not cropped, so both have the same pixel size
+    plt.close(fig)
+
+
+def _lune_plot(M_all, VR, mean_M, outpath):
     """Lune source-type plot (Tape & Tape 2012) of the whole bootstrap
-    ensemble, Hammer equal-area projection, members coloured by VR."""
-    fig, ax = plt.subplots(figsize=(5.5, 8))
+    ensemble, Hammer equal-area projection, members coloured by VR. Drawn
+    stretched sideways by `stretch` to use the page width like the Hudson plot
+    (areas stay proportional; 1 gives the usual narrow lune)."""
+    stretch = 2.0
+    fig, ax = _source_type_canvas()
 
     # graticule: meridians every 10 deg (boundary at +/-30), parallels every 15 deg
     dd = np.linspace(-90, 90, 361)
@@ -1984,7 +1968,8 @@ def _lune_plot(M_all, VR, mean_M, best_M, outpath):
     sc = ax.scatter(x[order], y[order], c=VR[order], cmap='viridis',
                     s=10 if len(VR) <= 5000 else 3, alpha=0.6,
                     edgecolors='none', rasterized=True, zorder=2)
-    cbar = fig.colorbar(sc, ax=ax, fraction=0.05, pad=0.08)
+    cbar = fig.colorbar(sc, cax=ax.inset_axes([1.14, 0.1, 0.09 / stretch, 0.8]))
+    cbar.solids.set_alpha(1)        # solid, not as transparent as the points
     cbar.set_label('Variance Reduction (%)')
 
     # reference source types, placed from their eigenvalues (l1, l2, l3)
@@ -1997,31 +1982,29 @@ def _lune_plot(M_all, VR, mean_M, best_M, outpath):
         rx, ry = _hammer_xy(rg, rd)
         ax.plot(rx, ry, 'o', color='black', ms=5, zorder=4)
         ha = 'right' if rg[0] < -1 else ('left' if rg[0] > 1 else 'center')
-        dx = -0.04 if ha == 'right' else (0.04 if ha == 'left' else 0.0)
+        dx = (-0.04 if ha == 'right' else (0.04 if ha == 'left' else 0.0)) / stretch
         if abs(rd[0]) > 85:                                   # poles: above / below
             dy = 0.06 if rd[0] > 0 else -0.1
-        else:                                                 # DC: just above its dot
-            dy = 0.07 if ha == 'center' else 0.0
+        else:                                                 # DC: just below its dot, clear of 'Mean solution'
+            dy = -0.07 if ha == 'center' else 0.0
         ax.text(rx[0] + dx, ry[0] + dy, label, ha=ha, va='center', fontsize=9, zorder=5)
 
-    # best solution, then the mean moment tensor on top of it
-    for M, mk, col, lab, z in ((best_M, 's', 'black', 'Best solution', 6),
-                               (mean_M, '*', 'red', 'Mean MT', 7)):
-        if M is None:
-            continue
-        mg, md = _lune_coords(np.asarray(M, dtype=float)[None])
-        mx, my = _hammer_xy(mg, md)
-        ax.plot(mx, my, mk, color=col, ms=16 if mk == '*' else 8,
-                markeredgecolor='black' if mk == '*' else 'white', zorder=z, label=lab)
-    ax.legend(loc='lower left', fontsize=8, framealpha=0.85)
+    # small beachball of the mean moment tensor, as in the Hudson plot
+    mg, md = _lune_coords(np.asarray(mean_M, dtype=float)[None])
+    mx, my = (float(v[0]) for v in _hammer_xy(mg, md))
+    if HAVE_PYROCKO:
+        beachball.plot_beachball_mpl(
+            pmt.MomentTensor(m=np.asarray(mean_M, dtype=float)), ax, position=(mx, my),
+            size=15, color_t='red', color_p='white', edgecolor='black',
+            linewidth=1.0, alpha=1.0, zorder=10)
+    else:
+        ax.plot(mx, my, '*', color='red', ms=16, markeredgecolor='black', zorder=10)
+    ax.annotate('Mean solution', (mx, my), xytext=(0, 11), textcoords='offset points',
+                color='red', fontweight='bold', ha='center', va='bottom', fontsize=9, zorder=11)
 
-    ax.set_aspect('equal')
+    ax.set_aspect(1.0 / stretch)
     ax.set_axis_off()
-    ax.set_title('Lune source-type plot (Tape & Tape 2012)\n'
-                 'Bootstrap ensemble, N = %d' % len(VR), fontsize=17, fontweight='bold')
-    fig.tight_layout()
-    fig.savefig(outpath, dpi=150, bbox_inches='tight', pad_inches=0.15)
-    plt.close(fig)
+    _source_type_save(fig, 'Lune', len(VR), outpath)
 
 
 def _fuzzy_amplitudes(M_all, vecs3, chunk=2000):
@@ -2091,7 +2074,7 @@ def _hudson_cloud_plot(u_vals, v_vals, VR_plot, center_mt, label, outpath):
     norm = mcolors.Normalize(vmin=VR_plot.min(), vmax=VR_plot.max())
     cmap = plt.get_cmap('viridis')
 
-    fig, ax = plt.subplots(figsize=(8, 8))
+    fig, ax = _source_type_canvas()
     hudson.draw_axes(ax)
 
     sort_idx = np.argsort(VR_plot)  # higher VR plotted on top
@@ -2111,15 +2094,11 @@ def _hudson_cloud_plot(u_vals, v_vals, VR_plot, center_mt, label, outpath):
 
     sm = cm.ScalarMappable(cmap=cmap, norm=norm)
     sm.set_array([])
-    cbar = fig.colorbar(sm, ax=ax, fraction=0.046, pad=0.04)
+    cbar = fig.colorbar(sm, cax=ax.inset_axes([1.03, 0.1, 0.025, 0.8]))
     cbar.set_label('Variance Reduction (%)', rotation=270, labelpad=15)
 
     ax.set_aspect('equal')
-    ax.set_title("Hudson Plot: Bootstrap Cloud with " + label,
-                 fontsize=17, fontweight='bold')
-    fig.tight_layout()
-    fig.savefig(outpath, dpi=150, bbox_inches='tight', pad_inches=0.15)
-    plt.close(fig)
+    _source_type_save(fig, 'Hudson', n_pts, outpath)
 
 
 def _fmt_nz(fmt, v):
@@ -2157,7 +2136,7 @@ def _centroid_box_lines(info):
         out = ['Rule: full grid']
     if 'box' in info:
         b = info['box']
-        out.append('Box: X [{:.2f}, {:.2f}] km  Y [{:.2f}, {:.2f}] km  Z [{:.2f}, {:.2f}] km  '
+        out.append('Box: X North [{:.2f}, {:.2f}] km  Y East [{:.2f}, {:.2f}] km  Z [{:.2f}, {:.2f}] km  '
                    'T [{:.2f}, {:.2f}] s'.format(*b, *info['t']))
         out.append('Size: {:.2f} x {:.2f} x {:.2f} km, {} of {} grid points ({:.1f}%)'.format(
             b[1] - b[0], b[3] - b[2], b[5] - b[4], info['n_inbox'], info['n_total'],
@@ -2165,9 +2144,23 @@ def _centroid_box_lines(info):
     return out
 
 
-def _bootstrap_iterations(default=100):
+def _source_type_choice(default='hudson'):
+    """Bootstrap.SourceTypePlot: the source-type diagram to plot, 'hudson' or
+    'lune'. A missing key gives Hudson; any other value falls back to it with a warning."""
+    _v = (config.cfg.get('Bootstrap') or {}).get('SourceTypePlot')
+    if _v is None:
+        return default
+    _s = str(_v).strip().lower()
+    if _s in ('hudson', 'lune'):
+        return _s
+    _m = 'Bootstrap.SourceTypePlot {!r} is not "hudson" or "lune"; using {}'.format(_v, default)
+    config.logger.warning(_m); print('[WARN] ' + _m, flush=True)
+    return default
+
+
+def _bootstrap_iterations(default=1000):
     """Number of bootstrap perturbations (= sets of station weights) from
-    Bootstrap.Iterations. A missing key gives the default (100); an invalid value
+    Bootstrap.Iterations. A missing key gives the default (1000); an invalid value
     (not a whole number >= 1) falls back to the default with a warning."""
     _v = (config.cfg.get('Bootstrap') or {}).get('Iterations')
     if _v is None:
@@ -2197,7 +2190,7 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
     startBoot = time.perf_counter()
 
     # number of perturbations = number of different sets of station weights:
-    # Bootstrap.Iterations (default 100)
+    # Bootstrap.Iterations (default 1000)
     if num_iterations is None:
         num_iterations = _bootstrap_iterations()
     if num_realizations is None:
@@ -2230,11 +2223,11 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
                                    size=max(num_realizations, num_iterations))
     # station-level weights: the same weight on every used component (trace)
     # of a station (ISOLA-BaBoo, Zahradnik et al. 2026, sec. 2.4); removed
-    # components are already absent from Dobs/G. One weight per trace, in the
-    # trace order of G (station by station, its used components consecutive).
-    Wc = np.ascontiguousarray(np.repeat(dirichlet_samples,
-                                        np.asarray(ChannelsUsed, dtype=np.int64), axis=1))
-    config.logger.debug("Bootstrap: trace weights %s, time elapsed: %.2f s",
+    # components are already absent from Dobs/G. The traces of G are ordered
+    # station by station: station c holds the traces first[c] .. first[c+1]-1.
+    Wc = np.ascontiguousarray(dirichlet_samples)
+    first = np.concatenate(([0], np.cumsum(ChannelsUsed)))
+    config.logger.debug("Bootstrap: station weights %s, time elapsed: %.2f s",
                         Wc.shape, time.perf_counter() - startBoot)
 
     # =========================================================
@@ -2250,7 +2243,7 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
     gid, gx, gy, gz = grid[:, 0], grid[:, 1], grid[:, 2], grid[:, 3]
 
     _boot_cfg = config.cfg.get('Bootstrap', {})
-    _keep_frac       = float(_boot_cfg.get('KeepFraction',        0.1))
+    _keep_frac       = float(_boot_cfg.get('KeepFraction') or 0)
 
     # ── centroid-box subset ──────────────────────────────────────────────────
     xmin, xmax = gx.min(), gx.max()
@@ -2374,10 +2367,9 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
     valid_idx = idx0[valid]
     Coords = Coords[valid]
 
-    Gboot = np.ascontiguousarray(G[valid_idx])
     TimeshiftsBoot = np.ascontiguousarray(_tshifts_full)
     config.logger.debug("Bootstrap GF selection: %.2f s -> %s grid points, %s shifts",
-                        time.perf_counter() - startBoot, Gboot.shape[0], len(TimeshiftsBoot))
+                        time.perf_counter() - startBoot, len(valid_idx), len(TimeshiftsBoot))
 
     # =========================================================
     # 2b. Whole grid coloured by VR + bootstrap subset figure
@@ -2396,9 +2388,9 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
 
         fig, axes = plt.subplots(1, 3, figsize=(19, 5.5))
         panels = [
-            (gx, gy, 'X (km)', 'Y (km)',       (Xcmt, Ycmt), False),
-            (gx, gz, 'X (km)', 'Depth Z (km)', (Xcmt, Zcmt), True),
-            (gy, gz, 'Y (km)', 'Depth Z (km)', (Ycmt, Zcmt), True),
+            (gy, gx, 'Y East (km)', 'X North (km)',       (Ycmt, Xcmt), False),
+            (gx, gz, 'X North (km)', 'Depth Z (km)', (Xcmt, Zcmt), True),
+            (gy, gz, 'Y East (km)', 'Depth Z (km)', (Ycmt, Zcmt), True),
         ]
         sc = None
         for ax, (u, v, xl, yl, cmt_xy, flip) in zip(axes, panels):
@@ -2416,6 +2408,7 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
             if flip:
                 ax.invert_yaxis()
         cbar = fig.colorbar(sc, ax=axes, fraction=0.02, pad=0.02)
+        cbar.solids.set_alpha(1)        # solid, not as transparent as the points
         cbar.set_label('Variance Reduction (%)')
 
         fig.suptitle('Source grid coloured by Variance Reduction',
@@ -2447,15 +2440,15 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
     BootstrapAngles = []
     startIters = time.perf_counter()
     # NBEST = KeepFraction of all space-time (source, shift) pairs
-    _n_keep = max(1, int(_keep_frac * Gboot.shape[0] * len(TimeshiftsBoot)))
-    # the station weights are constant within each trace: the weight-free per-trace
-    # sums are computed once (CPU) and combined with the weights of all perturbations
-    # (CPU or GPU, the same routine)
-    if Wc.shape[1] != Gboot.shape[1] // 1024:
-        raise ValueError('bootstrap: {} trace weights for {} traces'.format(
-            Wc.shape[1], Gboot.shape[1] // 1024))
-    BootstrapResults = _bootstrap_members(Gboot, Dobs, Wc[:num_iterations], Dt, TimeshiftsBoot,
-                                          Coords, _n_keep, use_gpu=_USE_GPU and _CUDA_AVAILABLE)
+    _n_keep = max(1, int(_keep_frac * len(valid_idx) * len(TimeshiftsBoot)))
+    # one weight per station: the weight-free per-station sums are computed once
+    # and combined with the weights of all perturbations (CPU or GPU, the same routine)
+    if first[-1] != G.shape[1] // 1024:
+        raise ValueError('bootstrap: stations have {} traces, G has {}'.format(
+            first[-1], G.shape[1] // 1024))
+    BootstrapResults = _bootstrap_members(G, Dobs, Wc[:num_iterations], Dt, TimeshiftsBoot,
+                                          Coords, _n_keep, use_gpu=_USE_GPU and _CUDA_AVAILABLE,
+                                          first=first, points=valid_idx)
     # decomposition of all members in one call: silsub is a parallel Numba
     # function with ~20 ms start-up per call, so 100 calls (one per perturbation)
     # cost ~2 s, one call ~0.05 s. Every later use concatenates the members of
@@ -2464,7 +2457,7 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
         np.vstack([res[2] for res in BootstrapResults]), dtype=np.float64))]
     itersTime = time.perf_counter() - startIters
     config.logger.debug("Bootstrap iterations done: %s x %s grid points = %.2f s (%s ms/iter)",
-                        num_iterations, Gboot.shape[0], itersTime,
+                        num_iterations, len(valid_idx), itersTime,
                         round(1000.0 * itersTime / num_iterations))
 
     # =========================================================
@@ -2573,7 +2566,7 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
     _SUMMARY = {
         'invtimes':           invtimes,
         'num_iterations':     num_iterations,
-        'n_grid':             Gboot.shape[0],
+        'n_grid':             len(valid_idx),
         'itersTime':          itersTime,
         'computeTime':        computeTime,
         'result':             result,
@@ -2599,10 +2592,10 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
         'plotsTime':          plotsTime,
         'plotdir':            plotdir,
         'xyt_stats': {
-            'X (km)': (float(np.mean(all_coords[:, 0])),
+            'X North (km)': (float(np.mean(all_coords[:, 0])),
                        float(np.percentile(all_coords[:, 0], 15.87)),
                        float(np.percentile(all_coords[:, 0], 84.13))),
-            'Y (km)': (float(np.mean(all_coords[:, 1])),
+            'Y East (km)': (float(np.mean(all_coords[:, 1])),
                        float(np.percentile(all_coords[:, 1], 15.87)),
                        float(np.percentile(all_coords[:, 1], 84.13))),
             'Z (km)': (float(np.mean(all_coords[:, 2])),
@@ -2675,8 +2668,8 @@ def getBootstrapping(num_iterations=None, num_realizations=None):
                 _cname, _med, _p16, _p84, _p025, _p975))
         _bw()
         _bw('Centroid position and time:')
-        _bstat('X (km)', 'X', '{:.2f}')
-        _bstat('Y (km)', 'Y', '{:.2f}')
+        _bstat('X North (km)', 'X', '{:.2f}')
+        _bstat('Y East (km)', 'Y', '{:.2f}')
         _bstat('Z (km)', 'Z', '{:.2f}')
         _bstat('T (s)', 'T', '{:.2f}')
         _bw()
@@ -2711,7 +2704,7 @@ _FIG_CTX = None
 
 def _hist_row(plotdir, data2d, bests, titles, suptitle, fname,
               xranges=None, col_indices=None, fmts=None,
-              panel_size=(6, 4)):
+              panel_size=(6, 4), xlabels=None):
     """Histograms with mean + 68% + 95% CI lines and the best solution.
     col_indices: which columns of data2d/bests to use (default: all).
     xranges: per-panel (min, max) or None."""
@@ -2731,7 +2724,7 @@ def _hist_row(plotdir, data2d, bests, titles, suptitle, fname,
         ax.axvline(bests[data_i], color='black', linestyle='--',
                    linewidth=1.8, label='Best')
         ax.set_title(titles[plot_i], fontsize=13, fontweight='bold')
-        ax.set_xlabel('Value', fontsize=10)
+        ax.set_xlabel(xlabels[plot_i] if xlabels else titles[plot_i], fontsize=10)
         ax.grid(axis='y', linestyle='--', linewidth=0.5, alpha=0.5)
         ax.spines['top'].set_visible(False)
         ax.spines['right'].set_visible(False)
@@ -2749,15 +2742,6 @@ def _fig_is_full_mt(c):
             or np.std(c['SolutionParts'][:, 2]) > 1e-6)
 
 
-def _fig_fit_waveforms():
-    c = _FIG_CTX
-    fig = plt.figure(figsize=(12, 4))
-    plt.plot(c['Dobs'])
-    plt.plot(c['result']["Dsynth"])
-    plt.legend(['Dobs', 'Dsynth'])
-    plt.title('Waveform fit (best solution)')
-    fig.savefig(os.path.join(c['plotdir'], _rv('fit_waveforms.png')), dpi=150)
-    plt.close(fig)
 
 
 def _fig_decomposition():
@@ -2773,7 +2757,8 @@ def _fig_decomposition():
     _hist_row(c['plotdir'], sp, c['BestParts'], titles,
               'Moment Tensor Decomposition (N = %d)' % len(sp),
               'hist_decomposition.png', xranges=ranges,
-              col_indices=cols, fmts=['%.0f'] * len(cols))
+              col_indices=cols, fmts=['%.0f'] * len(cols),
+              xlabels=[t.replace('%', ' (%)') for t in titles])
 
 
 def _fig_magnitudes():
@@ -2781,7 +2766,7 @@ def _fig_magnitudes():
     mags = c['Magnitudes']
     _hist_row(c['plotdir'], mags, c['BestMagnitudes'], ['Mo', 'Mw'],
               'Magnitude Distributions (N = %d)' % len(mags), 'hist_magnitudes.png',
-              fmts=['%.2e', '%.2f'],
+              fmts=['%.2e', '%.2f'], xlabels=['M0 (N·m)', 'Mw'],
               panel_size=(7.5, 5.5))
 
 
@@ -2804,10 +2789,11 @@ def _fig_centroid_time():
     all_coords, CMT_BEST = c['all_coords'], c['CMT_BEST']
     fig, _axs = plt.subplots(2, 2, figsize=(15, 10))
     axes = _axs.ravel()
-    titles = ['Centroid Time (s, rel. origin)', 'X Coordinate (km)', 'Y Coordinate (km)', 'Depth Z (km)']
+    titles = ['Centroid Time (s, rel. origin)', 'X North (km)', 'Y East (km)', 'Depth Z (km)']
     # all_times, CMT_BEST[0] and tlim are in seconds (shift * Dt)
     data_list = [c['all_times'], all_coords[:, 0], all_coords[:, 1], all_coords[:, 2]]
     colors_ = ['#e05c5c', '#4a9e6b', '#d4813a', '#7e6abf']
+    xlabels = ['Centroid time (s)', 'X North (km)', 'Y East (km)', 'Depth (km)']
     custom_limits = [c['tlim'], c['xlim'], c['ylim'], c['zlim']]
     for i in range(4):
         data = np.asarray(data_list[i], dtype=float)
@@ -2826,7 +2812,7 @@ def _fig_centroid_time():
         ax.set_xlim(low_lim, high_lim)
         ax.set_ylim(0, 1.45 * counts.max())      # headroom: legend above the bars
         ax.set_title(titles[i], fontsize=13, fontweight='bold')
-        ax.set_xlabel('Value', fontsize=10)
+        ax.set_xlabel(xlabels[i], fontsize=10)
         ax.set_ylabel('Count', fontsize=10)
         ax.yaxis.set_tick_params(labelleft=True)
         ax.grid(axis='y', linestyle='--', linewidth=0.5, alpha=0.5)
@@ -2896,14 +2882,18 @@ def _tradeoff_plot(c, col, nd_label, fname):
     ax1.set_xlabel(nd_label, fontsize=11)
     ax1.set_ylabel('Variance Reduction (%)', fontsize=11)
     ax1.set_title('VR vs %s, colour = depth' % nd_label.split()[0], fontsize=14, fontweight='bold')
-    fig.colorbar(sc1, ax=ax1).set_label('Depth Z (km)')
+    cbar1 = fig.colorbar(sc1, ax=ax1)
+    cbar1.solids.set_alpha(1)           # solid, not as transparent as the points
+    cbar1.set_label('Depth Z (km)')
     sc2 = ax2.scatter(nd[order], depth[order], c=vr[order], cmap='viridis',
                       s=12, alpha=0.7, edgecolors='none')
     ax2.invert_yaxis()
     ax2.set_xlabel(nd_label, fontsize=11)
     ax2.set_ylabel('Depth Z (km)', fontsize=11)
     ax2.set_title('Depth vs %s, colour = VR' % nd_label.split()[0], fontsize=14, fontweight='bold')
-    fig.colorbar(sc2, ax=ax2).set_label('Variance Reduction (%)')
+    cbar2 = fig.colorbar(sc2, ax=ax2)
+    cbar2.solids.set_alpha(1)
+    cbar2.set_label('Variance Reduction (%)')
     for ax in (ax1, ax2):
         ax.grid(linestyle='--', linewidth=0.5, alpha=0.5)
         ax.spines['top'].set_visible(False)
@@ -2972,14 +2962,17 @@ def _fig_lune():
     mt_mean6 = np.append(mt_mean, 0) if len(mt_mean) == 5 else mt_mean
     _lune_plot(_fig_all_mats(c), c['VR_all'],
                build_moment_tensor(np.asarray(mt_mean6, dtype=np.float64)),
-               np.asarray(c['result']['Tensor'], dtype=float),
                os.path.join(c['plotdir'], _rv('lune_mean.png')))
 
 
+def _fig_source_type():
+    (_fig_lune if _source_type_choice() == 'lune' else _fig_hudson)()
+
+
 # one task per bootstrap figure (each independent: reads _FIG_CTX, writes one PNG)
-_BOOTSTRAP_FIG_TASKS = [_fig_fit_waveforms, _fig_decomposition, _fig_magnitudes,
+_BOOTSTRAP_FIG_TASKS = [_fig_decomposition, _fig_magnitudes,
                         _fig_centroid_time, _fig_iso, _fig_tradeoff, _fig_tradeoff_iso,
-                        _fig_hudson, _fig_lune, _fig_fuzzy]
+                        _fig_source_type, _fig_fuzzy]
 
 
 def _make_bootstrap_figures(**ctx):
@@ -3085,6 +3078,19 @@ def _write_timing_summary(stage_t):
         config.logger.warning('Could not save timing_summary.dat: %s', _e)
 
 
+def _first_run_report():
+    """
+    Sections of the first run's inversion_parameters.dat, by title. Used in revise
+    mode: window, grid and velocity model are fixed by that run's Green's
+    functions, whatever the configuration file says now.
+    """
+    try:
+        with open(os.path.join(config.workdir, 'output', 'inversion_parameters.dat')) as _f:
+            return {_b.split('\n')[0].strip(): _b for _b in _f.read().split('\n\n')}
+    except OSError:
+        return {}
+
+
 def _write_inversion_parameters():
     """Write inversion_parameters.dat to config.outputdir using current in-memory state."""
     try:
@@ -3112,8 +3118,12 @@ def _write_inversion_parameters():
         else:
             _il.append('   Source time function: delta (instantaneous)')
         _il.append('')
-        _tw0 = config.windowRules[0] if config.windowRules else 0.0
-        _Dt0 = _tw0 / 1024.0
+        _first  = _first_run_report() if config.revise else {}
+        _window = config.windowRules
+        if 'Time window' in _first:
+            _window = [float(_first['Time window'].split('Window:')[1].split()[0])]
+        _tw0  = _window[0] if _window else 0.0
+        _Dt0  = _tw0 / 1024.0
         _nyq0 = 1.0 / (2.0 * _Dt0) if _Dt0 else 0.0
         _il.append(' Time window')
         _il.append('   Window: {:.2f} s'.format(_tw0))
@@ -3152,7 +3162,7 @@ def _write_inversion_parameters():
         for _sh in _shifts:
             _il.append('   min={}  step={}  max={}  (samples)'.format(*_sh))
         for _i, _sh in enumerate(_shifts):
-            _tw = config.windowRules[_i] if _i < len(config.windowRules) else config.windowRules[-1]
+            _tw = _window[_i] if _i < len(_window) else _window[-1]
             _Dt = round(_tw / 1024.0, 4)
             _il.append('   min={:.2f}s  step={:.2f}s  max={:.2f}s  (Dt={:.4f}s, window={:.1f}s)'.format(
                 _sh[0] * _Dt, _sh[1] * _Dt, _sh[2] * _Dt, _Dt, _tw))
@@ -3174,7 +3184,7 @@ def _write_inversion_parameters():
             _sr  = _SUMMARY.get('result', {})
             _xc, _yc, _zc = _sr.get('Xcmt'), _sr.get('Ycmt'), _sr.get('Zcmt')
             if None not in (_xc, _yc, _zc):
-                _il.append('   Best centroid: X={:.2f} Y={:.2f} Z={:.2f} km'.format(_xc, _yc, _zc))
+                _il.append('   Best centroid: X North={:.2f} Y East={:.2f} Z={:.2f} km'.format(_xc, _yc, _zc))
             _btmin = _SUMMARY.get('boot_tminb')
             _btmax = _SUMMARY.get('boot_tmaxb')
             _bnsft = _SUMMARY.get('boot_n_shifts')
@@ -3188,6 +3198,19 @@ def _write_inversion_parameters():
             _il.append('   {}'.format(os.path.basename(_vm)))
         _il.append('')
         _il.append('=' * 62)
+        if config.revise:
+            _blocks = '\n'.join(_il).split('\n\n')
+            for _n, _b in enumerate(_blocks):
+                _title = _b.split('\n')[0].strip()
+                if _title in ('Time window', 'Source grid rules (km)', 'Velocity model(s)'):
+                    _blocks[_n] = _first.get(_title, _b + '\n   (current configuration: '
+                                             'first-run report not found)')
+                elif _title == 'Frequency bands applied (Hz)' and _title in _first:
+                    # the bands of this revision, the synthesis range of the first run
+                    _blocks[_n] = '\n'.join(
+                        [_l for _l in _b.split('\n') if _l.startswith((' Freq', '   Fmin='))] +
+                        [_l for _l in _first[_title].split('\n') if not _l.startswith((' Freq', '   Fmin='))])
+            _il = ['\n\n'.join(_blocks)]
         _ipar_path = os.path.join(config.outputdir, _rv('inversion_parameters.dat'))
         with open(_ipar_path, 'w') as _ipar_f:
             _ipar_f.write('\n'.join(_il) + '\n')
@@ -3287,6 +3310,34 @@ def visualizeResults(stage_t=None):
 
 
 @config.time
+def _add_bootstrap_uncertainties(org, mag, mt, horg, bx, by, summary):
+    """Write the bootstrap 68% intervals into the QuakeML quantities. The values
+    stay those of the best solution; lowerUncertainty / upperUncertainty are the
+    distances from the value down to the 16th and up to the 84th percentile
+    (0 if the value itself lies beyond that percentile)."""
+    es, comp = summary['ens_stats'], summary['M_comp_stats']
+
+    def err(value, lo, hi):
+        return QuantityError(lower_uncertainty=max(float(value) - float(lo), 0.0),
+                             upper_uncertainty=max(float(hi) - float(value), 0.0),
+                             confidence_level=68.0)
+
+    mag.mag_errors = err(mag.mag, es['Mw'][1], es['Mw'][2])
+    mt.scalar_moment_errors = err(mt.scalar_moment, es['M0'][1], es['M0'][2])
+    # NED -> RTP, as the tensor itself (a minus sign swaps the two limits)
+    for name, key, sign in (('m_rr', 'Mzz', 1), ('m_tt', 'Mxx', 1), ('m_pp', 'Myy', 1),
+                            ('m_rt', 'Mxz', 1), ('m_rp', 'Myz', -1), ('m_tp', 'Mxy', -1)):
+        lo, hi = sorted((sign * comp[key][1], sign * comp[key][2]))
+        setattr(mt.tensor, name + '_errors', err(getattr(mt.tensor, name), lo, hi))
+    # centroid: time (s), depth (m), latitude and longitude (degrees)
+    org.time_errors = err(org.time - horg.time, es['T'][1], es['T'][2])
+    org.depth_errors = err(org.depth, es['Z'][1] * 1000.0, es['Z'][2] * 1000.0)
+    org.latitude_errors = err(org.latitude, cart2earth(horg.latitude, horg.longitude, es['X'][1], by)[0],
+                              cart2earth(horg.latitude, horg.longitude, es['X'][2], by)[0])
+    org.longitude_errors = err(org.longitude, cart2earth(horg.latitude, horg.longitude, bx, es['Y'][1])[1],
+                               cart2earth(horg.latitude, horg.longitude, bx, es['Y'][2])[1])
+
+
 def exportResults():
     """
     Builds everything the original site pipeline consumed from the Fortran
@@ -3485,10 +3536,12 @@ def exportResults():
     fm.nodal_planes = NodalPlanes(
         nodal_plane_1=NodalPlane(strike=round(float(bp1[0])), dip=round(float(bp1[1])), rake=round(float(bp1[2]))),
         nodal_plane_2=NodalPlane(strike=round(float(bp2[0])), dip=round(float(bp2[1])), rake=round(float(bp2[2]))))
+    # axis lengths = eigenvalues of the moment tensor (N m), required by QuakeML / SC3ML
+    _lp, _ln, _lt = (float(v) for v in np.linalg.eigvalsh(np.asarray(result["Tensor"], dtype=float)))
     fm.principal_axes = PrincipalAxes(
-        p_axis=Axis(azimuth=round(float(result["BestP"][0])), plunge=round(float(result["BestP"][1]))),
-        t_axis=Axis(azimuth=round(float(result["BestT"][0])), plunge=round(float(result["BestT"][1]))),
-        n_axis=Axis(azimuth=round(float(result["BestB"][0])), plunge=round(float(result["BestB"][1]))))
+        p_axis=Axis(azimuth=round(float(result["BestP"][0])), plunge=round(float(result["BestP"][1])), length=_lp),
+        t_axis=Axis(azimuth=round(float(result["BestT"][0])), plunge=round(float(result["BestT"][1])), length=_lt),
+        n_axis=Axis(azimuth=round(float(result["BestB"][0])), plunge=round(float(result["BestB"][1])), length=_ln))
     mt.variance = float(result["VR"]) / 100.0
     mt.variance_reduction = float(result["VR"])
 
@@ -3624,6 +3677,10 @@ def exportResults():
     mt.extra['stvar'] = {'namespace': 'custom', 'value': stvar}
     mt.extra['fmvar'] = {'namespace': 'custom', 'value': fmvar}
 
+    # bootstrap 68% intervals, if the bootstrap of THIS solution has run
+    if _SUMMARY is not None and _SUMMARY.get('result') is result:
+        _add_bootstrap_uncertainties(org, mag, mt, horg, bx, by, _SUMMARY)
+
     evt.focal_mechanisms.append(fm)
     evt.origins.append(org)
     evt.magnitudes.append(mag)
@@ -3730,7 +3787,7 @@ def _renderBootstrapPage(plotdir, st, result):
        2. Ensemble Statistics - mean, 68% and 95% CI of Mw, DC, CLVD,
           ISO, x/y/z and centroid time + centroid/time, decomposition and
           Mo/Mw histograms.
-       3. Uncertainty Visualization  - Hudson, lune, depth/VR trade-off, ISO.
+       3. Uncertainty Visualization  - Hudson or lune, depth/VR trade-off, ISO.
        4. Bootstrap Box - source grid with the bootstrap subset (full width).
     """
     import re
@@ -3816,8 +3873,8 @@ def _renderBootstrapPage(plotdir, st, result):
                 + row('DC (%)', 'DC', '{:.0f}')
                 + row('CLVD (%)', 'CLVD', '{:.0f}')
                 + (row('ISO (%)', 'ISO', '{:.0f}') if st.get('full_mt') else '')
-                + row('X (km)', 'x', '{:.1f}')
-                + row('Y (km)', 'y', '{:.1f}')
+                + row('X North (km)', 'x', '{:.1f}')
+                + row('Y East (km)', 'y', '{:.1f}')
                 + row('Z depth (km)', 'z', '{:.1f}')
                 + row('Centroid time (s)', 'time', '{:.2f}'))
     loc_table = (
@@ -3838,7 +3895,7 @@ def _renderBootstrapPage(plotdir, st, result):
                 + '</div>')
 
     # ---- section 3: Uncertainty Visualization ----
-    # source type (Hudson, lune, trade-off with depth and VR); the decomposition
+    # source type (Hudson or lune, trade-off with depth and VR); the decomposition
     # and ISO histograms are in the Ensemble Statistics section
     def _cell(f, basis, maxw, h=None):
         im = img(f, ('height:{}px;width:auto;max-width:100%'.format(h) if h
@@ -3851,8 +3908,7 @@ def _renderBootstrapPage(plotdir, st, result):
     unc = (
         '<div style="display:flex;flex-wrap:wrap;gap:16px;justify-content:center;'
         'align-items:flex-start;max-width:1300px;margin:6px auto">'
-        + _cell('hudson_mean.png', 380, 440, 480)
-        + _cell('lune_mean.png', 300, 330, 480)
+        + _cell(_source_type_choice() + '_mean.png', 600, 860)
         + _cell('tradeoff_depth_vr.png', 600, 880)
         + _cell('tradeoff_depth_vr_iso.png', 600, 880)      # below it, same size (full MT)
         + '</div>')
@@ -3970,7 +4026,7 @@ def getInversions():
             _w('Condition number: {:.2f}'.format(_r['Condition']))
             if 'Xcmt' in _r:
                 _w()
-                _w('CMT grid position:  X={:.2f} km  Y={:.2f} km  Depth={:.2f} km'.format(
+                _w('CMT grid position:  X={:.2f} km  Y={:.2f} km  Depth={:.2f} km  (X North, Y East)'.format(
                     _r['Xcmt'], _r['Ycmt'], _r['Zcmt']))
             if 'CMT_lat' in _r:
                 _w('CMT location:       Lat={:.4f}  Lon={:.4f}'.format(
@@ -4182,7 +4238,7 @@ def _check_inversion_inputs(G, Dobs, Dt):
     return valid
 
 
-def getElemse(skip_createAllstat=False, hes_files=None, allstat_file=None, inpinv_file=None):
+def getElemse(hes_files, allstat_file, inpinv_file):
     """
     Build the Green's-function G matrix (elemse) and set a partial _BOOT_CTX
     so that getGraphSearch() can run before the
@@ -4190,7 +4246,7 @@ def getElemse(skip_createAllstat=False, hes_files=None, allstat_file=None, inpin
 
     Call order:
         getGreens()                 -- AXITRA Green's functions
-        getElemse()                 -- this: createInpinv/createAllstat/createRaw + build G
+        getElemse()                 -- this: build G and Dobs
         getGraphSearch()            -- optional, uses G from _BOOT_CTX
         getInversions()             -- detects G in _BOOT_CTX → runs kernel only
         getBootstrapping()
@@ -4201,64 +4257,20 @@ def getElemse(skip_createAllstat=False, hes_files=None, allstat_file=None, inpin
         chunk_sizes, result={}, vr=None
     The result and vr fields are populated later by getInversions().
 
-    When called from calculateInversions(), hes_files / allstat_file / inpinv_file
-    are provided — file creation and directory scanning are skipped.
-    config.outputdir must already be set to the combination folder by the caller.
+    The caller (calculateInversions() or the revise run) writes the inpinv, allstat
+    and raw files, passes hes_files / allstat_file / inpinv_file and sets
+    config.outputdir to the combination folder.
     """
     global _BOOT_CTX
 
-    _managed = hes_files is not None  # True when called from calculateInversions()
+    greens_files = hes_files
+    greens = [os.path.basename(f) for f in greens_files]
+    base   = greens[0]
+    _, icrustal, igrdat, igrid, _, _ = base.split('.')
 
-    if not _managed:
-        config.logger.info('Creating Inversions configuration files (inpinv) '
-                           'based on Time-shift rules')
-        config.logger.info(config.dump(config.shiftRules))
-        createInpinv()
-
-        if not skip_createAllstat:
-            config.logger.info('Select Stations for inversion (allstat)')
-            createAllstat()
-
-            config.logger.info('Creating raw data files for ISOLA parsing')
-            createRaw()
-        else:
-            config.logger.info('Skipping createAllstat/createRaw (revise mode — using pre-written allstat)')
-
-        # ---- resolve greens files -------------------------------------------
-        def _chunk_no(fname):
-            return int(os.path.basename(fname).split('.')[-2])
-
-        greens_files = sorted(
-            [os.path.join(config.greendir, f)
-             for f in os.listdir(config.greendir) if f.endswith(".hes")],
-            key=_chunk_no)
-        greens = [os.path.basename(f) for f in greens_files]
-        base   = greens[0]
-        _, icrustal, igrdat, igrid, _, _ = base.split('.')
-
-        allstat = sorted(os.listdir(config.allstatdir))[0]
-        inpinv  = sorted(os.listdir(config.inpinvdir))[0]
-
-        invdir = '{}.{}.{}.{}.{}'.format(
-            allstat.split('.')[0][7:],
-            inpinv.split('.')[0][6:],
-            icrustal, igrdat, igrid)
-        outdir = os.path.join(config.inversiondir, invdir)
-        os.makedirs(outdir, exist_ok=True)
-
-        allstat_path = os.path.join(config.allstatdir, allstat)
-        inpinv_path  = os.path.join(config.inpinvdir,  inpinv)
-    else:
-        # caller (calculateInversions) has already set config.outputdir
-        # and passes the exact files to use — no scanning or creation needed
-        greens_files = hes_files
-        greens = [os.path.basename(f) for f in greens_files]
-        base   = greens[0]
-        _, icrustal, igrdat, igrid, _, _ = base.split('.')
-
-        allstat_path = allstat_file
-        inpinv_path  = inpinv_file
-        outdir       = config.outputdir
+    allstat_path = allstat_file
+    inpinv_path  = inpinv_file
+    outdir       = config.outputdir
 
     job = {
         "allstat":      allstat_path,
@@ -4429,6 +4441,7 @@ def calculateInversions(stage_t=None):
     # ── 3. Main loop: invert every combination ─────────────────────────────────
     combo_idx = 0
     _best = None
+    _failed = []   # errors of skipped combinations
     for (icrustal, igrdat, igrid) in groups:
         group_files = hes_groups[(icrustal, igrdat, igrid)]
         for ai, allstat_path in enumerate(allstat_files):
@@ -4438,72 +4451,84 @@ def calculateInversions(stage_t=None):
                 # ── output folder ─────────────────────────────────────────
                 folder = '{}.{}.{}.{}.{}'.format(ai, ii, icrustal, igrdat, igrid)
                 config.outputdir = os.path.join(config.inversiondir, folder)
-                os.makedirs(config.outputdir, exist_ok=True)
+                # a failing combination is skipped: the others are still inverted
+                try:
+                    os.makedirs(config.outputdir, exist_ok=True)
 
-                print('\n[INFO] --- Combination {}/{} : allstat={} inpinv={} '
-                      'icrustal={} igrdat={} igrid={} ---'.format(
-                      combo_idx, total, ai, ii, icrustal, igrdat, igrid), flush=True)
+                    print('\n[INFO] --- Combination {}/{} : allstat={} inpinv={} '
+                          'icrustal={} igrdat={} igrid={} ---'.format(
+                          combo_idx, total, ai, ii, icrustal, igrdat, igrid), flush=True)
 
-                _ct = {}  # per-combo timing
+                    _ct = {}  # per-combo timing
 
-                # ── elemse ────────────────────────────────────────────────
-                _t = time.perf_counter()
-                getElemse(hes_files=group_files,
-                          allstat_file=allstat_path,
-                          inpinv_file=inpinv_path)
-                _dt = time.perf_counter() - _t
-                _ct['elementary seismogram calculation'] = _dt
-                print('[STAGE] {:<38s}: {:7.2f} s'.format(
-                    'elementary seismogram calculation', _dt), flush=True)
-                if stage_t is not None:
-                    stage_t['elementary seismogram calculation'] = \
-                        stage_t.get('elementary seismogram calculation', 0.0) + _dt
-
-                # ── graph search ──────────────────────────────────────────
-                _GRAPH_SEARCH_ALAS = None
-                _GS_SHARED = None
-                if gs_enabled:
-                    buildNeighborGraph()
-                    if _GS_SHARED is not None:
-                        print('[GS] Graph build      : {:7.0f} ms  ({} nodes)'.format(
-                              _GS_SHARED['graph_build_time'] * 1000,
-                              _GS_SHARED['Total_gridPoints']), flush=True)
-
-                    getGraphSearch()
-                    if _GRAPH_SEARCH_ALAS is not None:
-                        _mn = _GRAPH_SEARCH_ALAS['max_node']
-                        print('[GS] Graph Search     : {:7.0f} ms  '
-                              '(x={:.1f}, y={:.1f}, z={:.1f})'.format(
-                              _GRAPH_SEARCH_ALAS['gs_time'] * 1000,
-                              _mn[0], _mn[1], _mn[2]), flush=True)
-
-                # ── full inversion ────────────────────────────────────────
-                getInversions()
-                _ctx = _BOOT_CTX
-                _inv_dt = (_ctx or {}).get('times', {}).get('kernel', 0.0)
-                _ct['full inversion (kernel)'] = _inv_dt
-                if stage_t is not None:
-                    stage_t['full inversion (kernel)'] = \
-                        stage_t.get('full inversion (kernel)', 0.0) + _inv_dt
-                if _ctx is not None and 'Xcmt' in _ctx.get('result', {}):
-                    _ri = _ctx['result']
-                    print('[STAGE] {:<38s}: {:7.2f} s  (x={:.1f}, y={:.1f}, z={:.1f})'.format(
-                        'full inversion (kernel)', _inv_dt,
-                        _ri['Xcmt'], _ri['Ycmt'], _ri['Zcmt']), flush=True)
-                else:
+                    # ── elemse ────────────────────────────────────────────────
+                    _t = time.perf_counter()
+                    getElemse(hes_files=group_files,
+                              allstat_file=allstat_path,
+                              inpinv_file=inpinv_path)
+                    _dt = time.perf_counter() - _t
+                    _ct['elementary seismogram calculation'] = _dt
                     print('[STAGE] {:<38s}: {:7.2f} s'.format(
-                        'full inversion (kernel)', _inv_dt), flush=True)
+                        'elementary seismogram calculation', _dt), flush=True)
+                    if stage_t is not None:
+                        stage_t['elementary seismogram calculation'] = \
+                            stage_t.get('elementary seismogram calculation', 0.0) + _dt
 
-                # ── remember the best combination (full-precision VR) ─────
-                # the bootstrap, the figures and the event page are made only
-                # for the best combination, after all combinations are inverted
-                _vr_c = float((_ctx or {}).get('result', {}).get('VR', -np.inf))
-                _write_timing_summary(_ct)
-                if _best is None or _vr_c > _best['vr']:
-                    _best = {'vr': _vr_c, 'dir': config.outputdir, 'ctx': _ctx, 'ct': _ct,
-                             'gs': {_n: globals()[_n] for _n in ['_GRAPH_SEARCH_ALAS', '_GS_SHARED']}}
+                    # ── graph search ──────────────────────────────────────────
+                    _GRAPH_SEARCH_ALAS = None
+                    _GS_SHARED = None
+                    if gs_enabled:
+                        buildNeighborGraph()
+                        if _GS_SHARED is not None:
+                            print('[GS] Graph build      : {:7.0f} ms  ({} nodes)'.format(
+                                  _GS_SHARED['graph_build_time'] * 1000,
+                                  _GS_SHARED['Total_gridPoints']), flush=True)
 
-    print('\n[INFO] calculateInversions: all {} combination(s) inverted.'.format(total), flush=True)
+                        getGraphSearch()
+                        if _GRAPH_SEARCH_ALAS is not None:
+                            _mn = _GRAPH_SEARCH_ALAS['max_node']
+                            print('[GS] Graph Search     : {:7.0f} ms  '
+                                  '(x={:.1f}, y={:.1f}, z={:.1f})'.format(
+                                  _GRAPH_SEARCH_ALAS['gs_time'] * 1000,
+                                  _mn[0], _mn[1], _mn[2]), flush=True)
+
+                    # ── full inversion ────────────────────────────────────────
+                    getInversions()
+                    _ctx = _BOOT_CTX
+                    _inv_dt = (_ctx or {}).get('times', {}).get('kernel', 0.0)
+                    _ct['full inversion (kernel)'] = _inv_dt
+                    if stage_t is not None:
+                        stage_t['full inversion (kernel)'] = \
+                            stage_t.get('full inversion (kernel)', 0.0) + _inv_dt
+                    if _ctx is not None and 'Xcmt' in _ctx.get('result', {}):
+                        _ri = _ctx['result']
+                        print('[STAGE] {:<38s}: {:7.2f} s  (x={:.1f}, y={:.1f}, z={:.1f})'.format(
+                            'full inversion (kernel)', _inv_dt,
+                            _ri['Xcmt'], _ri['Ycmt'], _ri['Zcmt']), flush=True)
+                    else:
+                        print('[STAGE] {:<38s}: {:7.2f} s'.format(
+                            'full inversion (kernel)', _inv_dt), flush=True)
+
+                    # ── remember the best combination (full-precision VR) ─────
+                    # the bootstrap, the figures and the event page are made only
+                    # for the best combination, after all combinations are inverted
+                    _vr_c = float((_ctx or {}).get('result', {}).get('VR', -np.inf))
+                    _write_timing_summary(_ct)
+                    if _best is None or _vr_c > _best['vr']:
+                        _best = {'vr': _vr_c, 'dir': config.outputdir, 'ctx': _ctx, 'ct': _ct,
+                                 'gs': {_n: globals()[_n] for _n in ['_GRAPH_SEARCH_ALAS', '_GS_SHARED']}}
+                except Exception as _e:   # not Ctrl+C
+                    _msg = 'Combination {} failed and is skipped: {}'.format(folder, _e)
+                    config.logger.warning(_msg, exc_info=True)
+                    print('[WARN] ' + _msg, flush=True)
+                    _failed.append(_e)
+
+    # nothing could be inverted: stop with the (first) error
+    if _best is None and _failed:
+        raise _failed[0]
+
+    print('\n[INFO] calculateInversions: {} of {} combination(s) inverted.'.format(
+          total - len(_failed), total), flush=True)
 
     # ── Best combination (highest VR, full precision; first one on a tie) ────
     _best_dir = None
@@ -4833,7 +4858,7 @@ def _gs_format_solution_dat(sol, max_node):
     lines.append(f'Singulars: [{" ".join(f"{v:.4e}" for v in sv)}]')
     lines.append(f'Condition number: {sol["cond_num"]:.2f}')
     x, y, z = max_node
-    lines.append(f'CMT grid position:  X={x:.2f} km  Y={y:.2f} km  Depth={z:.2f} km')
+    lines.append(f'CMT grid position:  X={x:.2f} km  Y={y:.2f} km  Depth={z:.2f} km  (X North, Y East)')
     if sol['lat'] is not None:
         lines.append(f'CMT location:       Lat={sol["lat"]:.4f}  Lon={sol["lon"]:.4f}')
     return lines

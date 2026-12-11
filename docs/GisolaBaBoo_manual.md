@@ -302,7 +302,7 @@ First, traces with gaps or with data that are inconsistent with the metadata are
 ```yaml
 Stream:
   Modules: ['clip', 'mouse', 'ppsdoffline']
-  MouseAlgorithm: 1           # 1 = Vackář 2015 (default), 2 = Zahradník 2026 (new)
+  MouseAlgorithm: 2           # 1 = Vackář 2015, 2 = Zahradník 2026 (default)
 ```
 *Figure 8. Signal quality modules.*
 
@@ -312,7 +312,7 @@ Stream:
 | `snr` | signal-to-noise ratio below the minimum |
 | `ppsd` | the power spectral density of one hour of pre-event noise, compared with a noise model |
 | `ppsdoffline` | the same, using PSD results computed beforehand by tools/ppsd_app/ppsd_app.py, which must run regularly (e.g. daily by cron); a trace without a result file is rejected. Faster in real time. |
-| `mouse` | long-period disturbances ("mouse") in broadband records, detected by one of two algorithms, chosen by the user with MouseAlgorithm: 1 (Vackář 2015, default) or 2 (new, Zahradník 2026) |
+| `mouse` | long-period disturbances ("mouse") in broadband records, detected by one of two algorithms, chosen by the user with MouseAlgorithm: 1 (Vackář 2015) or 2 (Zahradník 2026, default) |
 
 For real time, ppsdoffline is faster than ppsd, which needs one hour of pre-event data; an empty list [] runs no checks.
 
@@ -493,6 +493,7 @@ Bootstrap:
   Enabled: true
   Iterations: 1000      # number of random sets of station weights
   KeepFraction: 0       # NBEST: fraction of (point, shift) pairs
+  SourceTypePlot: hudson   # source-type figure: hudson or lune
   CentroidBoxVR: 0.7    # points with VR >= 0.7 x VRmax; null = off
   CentroidBox: null     # rules [Mmin, Mmax, Dx, Dy, Dz] km
   #  - [0.0,  5.5,  6,  6, 8]
@@ -505,7 +506,8 @@ Bootstrap:
 |---|---|
 | Enabled | true / false. When false, only the best solution is reported. |
 | Iterations | number of bootstrap iterations, each with its own random set of station weights (default 1000). |
-| KeepFraction | NBEST, the number of best (grid point, time shift) pairs kept in each repetition, as a fraction of all pairs in the centroid box (0 in the example, 0.1 if the key is missing). With 0, the default of the configuration file, only the single best pair is kept in each repetition, as in the original Bayesian bootstrap. A positive fraction also keeps the near-optimal pairs of each repetition, to reduce the overconfidence of a single best-fit solution, as in ISOLA-BaBoo (Zahradník et al., 2026). A grid point can enter several times with different time shifts. |
+| KeepFraction | NBEST, the number of best (grid point, time shift) pairs kept in each repetition, as a fraction of all pairs in the centroid box (0 in the example and if the key is missing). With 0, the default of the configuration file, only the single best pair is kept in each repetition, as in the original Bayesian bootstrap. A positive fraction also keeps the near-optimal pairs of each repetition, to reduce the overconfidence of a single best-fit solution, as in ISOLA-BaBoo (Zahradník et al., 2026). A grid point can enter several times with different time shifts. |
+| SourceTypePlot | the source-type figure of the event page: hudson (default) or lune. Only the chosen one is made, both at the same size. Any other value gives hudson, with a warning. The lune is drawn stretched sideways to use the page width; its areas stay proportional. |
 | CentroidBoxVR | the grid points searched: the bounding box (in X, Y and Z) of all grid points whose best VR is at least this fraction of VRmax, 0 < value ≤ 1. Larger values give a smaller box; 1.0 keeps only the best point. |
 | CentroidBox | optional rules [Mmin, Mmax, Dx, Dy, Dz]: a box of ±Dx, ±Dy, ±Dz km around the best centroid, moved inside the grid at its edges. This rule overrides CentroidBoxVR for the magnitudes it covers, so set CentroidBox to null to use CentroidBoxVR. |
 
@@ -518,6 +520,8 @@ The user controls the bootstrap through three settings:
 By default, Gisola-BaBoo runs the original Bayesian bootstrap: Iterations = 1000 and KeepFraction = 0, so that each repetition gives its single best solution. To run the ISOLA-BaBoo version, set Iterations = 100 and a positive KeepFraction, for example 0.02.
 
 The result is an ensemble of NBEST × Iterations solutions. From it, Gisola-BaBoo computes the mean moment tensor, with its nodal planes, and the mean values and the 68 % and 95 % confidence intervals of the tensor components, M0, Mw, DC, CLVD, ISO, the centroid position and the centroid time.
+
+The 68 % intervals are also written in event.xml and event_sc.xml, as lowerUncertainty and upperUncertainty (confidenceLevel 68) of Mw, the scalar moment, the six tensor components, and the time, depth, latitude and longitude of the centroid. The values themselves remain those of the best solution; the two uncertainties are the distances from the value down to the 16th and up to the 84th percentile of the ensemble (0 where the value lies beyond that percentile). An uncertainty of zero, for example in depth, does not mean that the quantity is known exactly: the solutions chose the same grid value, and the grid step still limits the resolution.
 
 ## Outputs
 
@@ -554,7 +558,7 @@ When several rules match an event (see Inversion Parameters), every combination 
 
 | File | Content |
 |---|---|
-| event.xml | QuakeML: origin, centroid, moment tensor (inversion type "zero trace" or "general"; DC, signed CLVD and signed ISO), nodal planes, quality, stations and components used. |
+| event.xml | QuakeML: origin, centroid, moment tensor (inversion type "zero trace" or "general"; DC, signed CLVD and signed ISO), nodal planes, quality, stations and components used, and the bootstrap 68 % uncertainties. |
 | event_sc.xml | the same in SeisComP format. |
 | mt.txt, emsc.txt | text summaries (mt.txt; EMSC format). |
 | solutions, correlations | the best solution at every grid point; the correlation and mechanism for every depth and time shift below the best epicentral position (as ISOLA's corr00.dat). |
@@ -575,9 +579,8 @@ The figures of the best combination are in output/plots/, as PNG files, and are 
 |---|---|
 | beachball | the focal mechanism of the best solution, with its nodal planes and the P and T axes |
 | map | the epicenter with the mechanism, and the stations used |
-| streams | the recorded waveforms (ground displacement) of the stations used, for the N, E and Z components; unused components are marked |
+| streams | the recorded waveforms (ground velocity) of the stations used, for the N, E and Z components; unused components are marked |
 | misfit | observed (black) and synthetic (red) waveforms of the best solution for every station and component, with the variance reduction of each trace |
-| fit_waveforms | the same observed (blue) and synthetic (orange) waveforms, with all the traces joined in one plot |
 | top | a horizontal section of the source grid at the best depth: the mechanism of each grid point, coloured by the correlation, with the best one in red |
 | northeast | two vertical sections of the grid through the best position (south–north and west–east), with the mechanism and the correlation at each point |
 | time | the mechanisms and their correlation as a function of the centroid time and the depth, at the best horizontal position |
@@ -587,8 +590,8 @@ The figures of the best combination are in output/plots/, as PNG files, and are 
 | hist_centroid_time | histograms of the centroid time and of the X, Y and Z position of the ensemble |
 | tradeoff_depth_vr | the ensemble members as CLVD against VR (coloured by depth) and CLVD against depth (coloured by VR), to show the trade-offs between source type, fit and depth |
 | tradeoff_depth_vr_iso | the same with ISO instead of CLVD; only for a full moment tensor |
-| hudson_mean | the ensemble in the Hudson source-type plot, coloured by VR, with the mean solution |
-| lune_mean | the same ensemble in the lune source-type plot (Tape and Tape) |
+| hudson_mean | the ensemble in the Hudson source-type plot, coloured by VR, with the mean solution (made when Bootstrap.SourceTypePlot is hudson, the default) |
+| lune_mean | the same ensemble in the lune source-type plot (Tape and Tape), stretched sideways, with the mean solution (made instead of hudson_mean when Bootstrap.SourceTypePlot is lune) |
 | beachball_fuzzy | the uncertainty of the mechanism: the shading shows, for each direction, the fraction of ensemble members that have tension (dark) or compression (light) there, with the best (red) and mean (green) nodal planes |
 | grid_vr_bootstrap | the source grid in map view and in two vertical sections, coloured by VR, with the part used by the bootstrap and the best solution |
 

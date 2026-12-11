@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-#    Copyright (C) 2026 Velentzas Vasilis
+#    Copyright (C) 2021 Triantafyllis Nikolaos (original Gisola)
+#    Copyright (C) 2026 Velentzas Vasilis (Gisola-BaBoo modifications)
 
-#    This file is part of Gisola 2.0.
+#    This file is part of Gisola-BaBoo, which is based on Gisola.
 
 #    GisolaBaBoo is free software: you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by
@@ -55,6 +56,7 @@ def _stage(name, t0, store):
 
 __copyright__ = "🄯 "+str(datetime.datetime.utcnow().year)+", Patras Seismological Laboratory - University of Patras "
 __credits__ = ["Vasilis Velentzas (velentzas.vasilhs@gmail.com),   Efthimios Sokos (esokos@upatras.gr)"]
+__original_credits__ = "Nikolaos Triantafyllis (triantafyl@noa.gr), Ioannis Venetis (venetis@unipi.gr), Ioannis Fountoulakis (ifountoul@noa.gr), Erion-Vasilis Pikoulis (pikoulis@ceid.upatras.gr), Efthimios Sokos (esokos@upatras.gr), Christos Evangelidis (cevan@noa.gr)"
 __author__= 'Vasilis Velentzas (velentzas.vasilhs@gmail.com)'
 __license__ = "GPLv3"
 __version__ = "1.0.0"
@@ -78,6 +80,7 @@ def print_help(func):
         print('License: ' + __license__)
         print('Author: ' + __author__)
         print ('Credits: '+ textwrap.TextWrapper().fill(text=''.join(__credits__)))
+        print(textwrap.TextWrapper().fill(text='Based on Gisola by: ' + __original_credits__))
         print( __copyright__+'\n')
         func()
     return inner
@@ -103,7 +106,7 @@ parser.add_argument('-d', '--datetime-range', metavar=('TIME'), help='invoke MT 
 parser.add_argument("--real-time", action="store_true", help='invoke --datetime-range for real-time use (FDSN bounded)', default=False)
 parser.add_argument("--home", metavar=('YEAR'), help='Render Home page for particular year (based on config.yaml results dir)', action='store', nargs=1, default=None)
 
-parser.add_argument("-s", "--station", metavar=('STA[.NEZ]'), help='override default stations selection. Optionally, components could be also specified.\nIt can be combined with --remove for the reverse result', action="extend", nargs="+", type=str, default=[])
+parser.add_argument("-s", "--station", metavar=('STA[.CHA[.COMPS]]'), help='override default stations selection, e.g. VLS or VLS.HH.NZ (channel code, then components).\nWith --revise use STA or STA.CHA.COMPS.\nIt can be combined with --remove for the reverse result', action="extend", nargs="+", type=str, default=[])
 parser.add_argument("--remove", help='it can only be used with --station. Invokes reverse result', action="store_true", default=False)
 parser.add_argument("--disable-filters", help='disable all filter checks in process', action="store_true", default=False)
 parser.add_argument("-cru", "--crustal", metavar=('FILEPATH'), help='override default crustal models', action="extend", nargs="+", type=str, default=None)
@@ -112,7 +115,7 @@ parser.add_argument("-tl", "--time-window", metavar=('FLOAT'), help='override de
 parser.add_argument("-ts", "--time-shift", metavar=('INT'), help='override default time search grid', action="append", nargs=3, type=int, default=None)
 parser.add_argument("-f", "--frequency", metavar=('FLOAT'), help='override default inversion frequency band (fmin fmax)', action="append", nargs=2, type=float, default=None)
 parser.add_argument("-r", "--revise", action="store_true", default=False, help='Trigger revised MT procedure. Computation assumes all available input exists\n(e.g. Greens\' Functions) and runs only the inversion and plot procedures.\nOnly --frequency, --time-shift, --station (--remove), --config' )
-parser.add_argument("--revise-config", metavar=('FILEPATH'), help='Alternative config file for revise mode. Drives all inversion parameters (frequency, timeshift, window, grid). Mutually exclusive with -f.', default=None, type=str)
+parser.add_argument("--revise-config", metavar=('FILEPATH'), help='Alternative config file for revise mode: frequency, time shift, source time function, isotropic areas and bootstrap settings. The window, grid, velocity model and data are those of the first run. GraphSearch and Bootstrap on/off come from --config. Mutually exclusive with -f and -ts.', default=None, type=str)
 parser.add_argument('-l', '--log', metavar=('FILEPATH'), help='override default main log file (./log)', nargs='?', default='./log', type=str)
 parser.add_argument('-v', '--version', action='version', version='%(prog)s v'+__version__)
 
@@ -124,6 +127,8 @@ if args.time_shift and args.revise_config:
     parser.error('--time-shift and --revise-config are mutually exclusive')
 if args.time_window and any(_w <= 0 for _w in args.time_window):
     parser.error('--time-window must be > 0')
+if args.revise and not args.event and not args.event_file:
+    parser.error('--revise needs an event ID, e.g. -r -e noa2026wwbox')
 
 # a revision re-uses the stations, data, Green's functions and window of the first run:
 # these overrides do not apply to it, so they are rejected and the revision continues
@@ -212,21 +217,36 @@ if args.event and not args.revise:
                 # try by event ID first; if not found, fall back to time window
                 # (as old Gisola: any error of the ID request, e.g. a server that
                 # rejects a date-time as an invalid ID, falls back to the time window)
+                _id_error = None
                 try:
                     _res = event.getFDSNWSCatalog(_cfg, logger, eventid=text[0])
                 except Exception as _e:
                     logger.info('Event ID request for %s failed (%s); trying it as a date-time', text[0], _e)
-                    _res = None
+                    _res, _id_error = None, _e
+                _why = 'No event found for {}'.format(text[0])
                 if not _res:
-                    _res = event.getFDSNWSCatalog(_cfg, logger, starttime=UTCDateTime(text[0])-5, endtime=UTCDateTime(text[0])+5)
+                    try:
+                        _time = UTCDateTime(text[0])
+                    except Exception:
+                        _time = None
+                        _why = 'No event found with the ID {}, and it is not a date-time'.format(text[0])
+                        if _id_error is not None:   # e.g. the server is down: say so
+                            _why += ' (the event server request failed: {})'.format(' '.join(str(_id_error).split())[:200])
+                    if _time is not None:
+                        _res = event.getFDSNWSCatalog(_cfg, logger, starttime=_time-5, endtime=_time+5)
                 if _res:
                     cat.append(_res[0])
                 else:
-                    logger.warning('No event found for %s', text[0])
-                    print(f'[WARN] No event found for {text[0]}', flush=True)
+                    logger.warning(_why)
+                    print('[WARN] ' + _why, flush=True)
             # create a manual object
             elif len(text)==6:
                 cat.append(event.getCatalog(text)[0])
+            else:
+                _why = ('Event {} ignored: give 1 value (ID or date-time) or 6 values '
+                        '(date-time magnitude type latitude longitude depth)'.format(' '.join(text)))
+                logger.warning(_why)
+                print('[WARN] ' + _why, flush=True)
         except Exception as _e:
             logger.warning('Could not retrieve event for %s: %s', text, _e)
             print(f'[WARN] Could not retrieve event {text}: {_e}', flush=True)
@@ -249,7 +269,10 @@ if args.crustal:
         _cfg['Green']['Crustal'].append({'Filepath': text, 'Geobox': None})
 
 if args.time_window:
-    _cfg['Inversion']['Window']=[[-10,10,_] for _ in args.time_window]
+    # the lowest magnitude of the Window rules is also the minimum magnitude
+    # requested from the event server (-d, --real-time): keep it
+    _min_mag = min(_r[0] for _r in _cfg['Inversion']['Window'])
+    _cfg['Inversion']['Window']=[[_min_mag,10,_] for _ in args.time_window]
 
 if args.time_shift:
     _cfg['Inversion']['TimeShift']=[[-10,10,[*_]] for _ in args.time_shift]
@@ -295,7 +318,7 @@ def _station_traces(spec):
 
 # by-pass azimuthal coverage rule
 if args.station and not args.remove:
-    _cfg['Inventory']['Azimuth']=[1,_cfg['Green']['MaxStations']]
+    _cfg['Inventory']['Azimuth']=[1,100000]
 
 if not args.revise:
     if len(cat) == 0:
@@ -321,6 +344,8 @@ if not args.revise:
             # no rule for this magnitude: the event cannot be computed, so it is skipped
             _no_rule = [_n for _r, _n in ((config.distRules, 'Inventory.Distance'),
                                           (config.gridRules, 'Green.Grid')) if not _r]
+            if config.cfg['Inventory']['WhiteList']['Filepath'] and config.magPriority is None:
+                _no_rule.append('Inventory.WhiteList.Rules')
             if _no_rule:
                 _msg = 'Event {} skipped: no {} rule for this magnitude'.format(_ev_label, ' or '.join(_no_rule))
                 config.logger.warning(_msg); print('[SKIP] ' + _msg, flush=True)
@@ -356,16 +381,25 @@ if not args.revise:
             inventory.selectAzm()
             _stage('azimuthal selection', _t, _STAGE_T)
 
-            if args.station and args.remove:
-                for sta in args.station:
-                    for tr in _station_traces(sta):
-                        config.st.remove(tr)
-
-            elif args.station and not args.remove:
+            if args.station:
                 _st=Stream()
                 for sta in args.station:
-                    _st+=_station_traces(sta)
-                config.st=_st
+                    _found=_station_traces(sta)
+                    if not _found:
+                        _msg = ('-s {}: matches no usable data (check the spelling; it may also be '
+                                'out of distance range or rejected by quality checks)'.format(sta))
+                        config.logger.warning(_msg); print('[WARN] ' + _msg, flush=True)
+                    _st+=_found
+                if args.remove:
+                    for tr in _st:
+                        if tr in config.st:
+                            config.st.remove(tr)
+                else:
+                    config.st=_st
+                if not config.st:
+                    _msg = 'Event {} skipped: no stations left after -s'.format(_ev_label)
+                    config.logger.warning(_msg); print('[SKIP] ' + _msg, flush=True)
+                    continue
 
             _t = time.perf_counter()
             stream.prioritize()
@@ -385,9 +419,9 @@ if not args.revise:
             IsolaPy.calculateInversions(_STAGE_T)
 
  
-        except:
+        except Exception:   # not Ctrl+C, which must stop the whole run
             _e = sys.exc_info()[1]
-            if isinstance(_e, RuntimeError) and str(_e).startswith('Azimuthal coverage'):
+            if isinstance(_e, RuntimeError) and str(_e).startswith(('Azimuthal coverage', 'No waveforms')):
                 # an expected quality rejection, not an error
                 _msg = 'Event {} skipped: {}'.format(_ev_label, _e)
                 config.logger.warning(_msg); print('[SKIP] ' + _msg, flush=True)
@@ -439,8 +473,12 @@ else:
                 print('[REVISE] No completed results found for {} — skipping.'.format(eventid), flush=True)
                 continue
 
-            latest  = max(dirs, key=os.path.getctime)
+            # run folders are named by their start time: take the newest by name (a
+            # system timestamp changes when a folder is edited or copied); renamed
+            # folders are used only if no time-named run exists
+            latest  = max(dirs, key=lambda d: (os.path.basename(d)[:4].isdigit(), os.path.basename(d)))
             workdir = os.path.join(_evt_dir, os.path.basename(latest))
+            print('[REVISE] Using run {}'.format(os.path.basename(latest)), flush=True)
 
             # ── 2. Find best combination by VR ────────────────────────────────
             _inv_folders = [f for f in glob.glob(os.path.join(workdir, 'inversions', '*'))
@@ -541,32 +579,35 @@ else:
                     line[5] = str(_freq_override[0])
                     line[6] = str(_freq_override[1])
 
-            # station component override
-            for sta in args.station:
-                res = sta.split('.')
-                if len(res) == 1:
-                    res.extend([None, 'NEZ'])
-                if len(res) == 3:
-                    for line in lines:
-                        if line[0] == res[0]:
-                            if bool(int(line[2])):
-                                line[2] = int('N' in list(res[2])) if not args.remove \
-                                          else int('N' not in list(res[2]))
-                            if bool(int(line[3])):
-                                line[3] = int('E' in list(res[2])) if not args.remove \
-                                          else int('E' not in list(res[2]))
-                            if bool(int(line[4])):
-                                line[4] = int('Z' in list(res[2])) if not args.remove \
-                                          else int('Z' not in list(res[2]))
-                            line[1] = int(int(line[2]) or int(line[3]) or int(line[4]))
-                            break
+            # station component override: same meaning of STA[.CHA[.COMPS]] as in a normal run
+            if args.station:
+                _data = read(os.path.join(workdir, 'streams_corrected.mseed'))
+                _named = {}   # station -> components named by -s
+                for spec in args.station:
+                    res = spec.split('.')
+                    cha = res[1] if len(res) > 1 and res[1] else '*'
+                    if len(cha) == 2:
+                        cha += '?'
+                    comps = res[2].upper() if len(res) > 2 and res[2] else ''
+                    found = [tr for tr in _data.select(station=res[0], channel=cha)
+                             if not comps or tr.stats.channel[-1] in comps]
+                    if not found:
+                        _msg = '-s {}: matches no data of the first run'.format(spec)
+                        config.logger.warning(_msg); print('[WARN] ' + _msg, flush=True)
+                        continue
+                    _named.setdefault(res[0], set()).update(
+                        [tr.stats.channel[-1] for tr in found] if comps else 'NEZ')
 
-            # if --station without --remove: zero out everything not in the list
-            if args.station and not args.remove:
-                _sta_list = [s.split('.')[0] for s in args.station]
                 for line in lines:
-                    if line[0] not in _sta_list:
-                        line[1] = line[2] = line[3] = line[4] = 0
+                    for col, comp in ((2, 'N'), (3, 'E'), (4, 'Z')):
+                        if int(line[col]):
+                            in_list = comp in _named.get(line[0], ())
+                            line[col] = int(not in_list if args.remove else in_list)
+                    line[1] = int(any(int(v) for v in line[2:5]))
+
+                if not any(int(line[1]) for line in lines):
+                    print('[SKIP] Event {} skipped: no stations left after -s'.format(eventid), flush=True)
+                    continue
 
             # write modified allstat next to the original (old Gisola: allstat<ai>.dat.revise)
             lines = [list(map(str, line)) for line in lines]
@@ -614,6 +655,12 @@ else:
             elif not os.path.isfile(_inpinv_file):
                 raise FileNotFoundError('time-shift file of the best combination not found: '
                                         + _inpinv_file)
+
+            # for inversion_parameters.revise.dat: the band and time shifts this
+            # revision really uses (the files it reads), not the configuration's
+            config.freqRules = [[float(lines[0][5]), float(lines[0][6])]]
+            with open(_inpinv_file) as _f:
+                config.shiftRules = [[int(_v) for _v in _f.read().split()[:3]]]
 
             def _chunk_no_r(fname):
                 return int(os.path.basename(fname).split('.')[-2])
@@ -678,6 +725,7 @@ else:
 
         except Exception:
             import traceback as _tb
+            print('[ERROR] Revision of {} failed'.format(eventid), flush=True)
             try:
                 config.logger.exception('Fatal Error occurred (revise)')
                 config.logger.info('Moving to next event, if any')

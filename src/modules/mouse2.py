@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 
 #    Copyright (C) 2021 Fountoulakis Ioannis
+#    Copyright (C) 2026 Velentzas Vasilis (Gisola-BaBoo modifications)
 
-#    This file is part of Gisola.
+#    This file is part of Gisola-BaBoo, which is based on Gisola.
 
 #    Gisola is free software: you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by
@@ -174,7 +175,7 @@ class mouse:
 				self.invert_1D(D, shift)
 		if step2 < step: # more detailed time grid search around time found in the previous step
 			T_min = self.shift-step+step2
-			T_max = self.shift+step
+			T_max = min(self.shift+step, length) # a shift beyond the record would index outside self.a
 			if self.shift == int(length-t_max/dt): # the first inverted time
 				T_min = self.shift+step2 # to avoid serching outside the time window
 			elif self.shift == int(length-t_min/dt-1): # the last inverted time
@@ -353,7 +354,63 @@ def prepR(st, t, bitrate=10):
 		st.decimate(factor)
 
 
-def mouseChaser(st, t_start_origin, t_min, t_max):
+# A mouse is removed only if it is big enough to matter: the size
+# is the peak of the fitted mouse in m/s^2 (peak of the fitted integrated record x count2ground x
+# 4 pi^2 / Tcorner^2).
+DEFAULT_MIN_SIZE = 5.0e-4
+
+
+def _min_size(min_size):
+    if min_size is None:
+        min_size = DEFAULT_MIN_SIZE
+    return float(min_size) if min_size else None
+
+
+def _fitted_size(M, count2ground, tcorner):
+    """Peak of the best-fitting mouse converted to m/s^2 (0 if it cannot be evaluated)."""
+    try:
+        dt = M.dt
+        shift = M.shift
+        t_mouse = (M.reclen - shift) * dt
+        i0 = int((t_mouse - M.fit_time_before) / dt)
+        i1 = int((t_mouse + M.fit_time_after) / dt)
+        on = M.reclen - int(M.onset / dt)
+        idx = np.arange(i0, i1)
+        k = idx + shift - on
+        ok = (idx >= 0) & (idx < M.reclen) & (k >= 0) & (k < len(M.mouse))
+        if not ok.any():
+            return 0.0
+        peak = float(np.max(np.abs(M.mouse[k[ok]].real * M.amplitude)))
+        return peak * count2ground * 4.0 * np.pi ** 2 / tcorner ** 2
+    except Exception:
+        return 0.0
+
+
+# The same extra rule as in modules/mouse.py, adapted to the fit of this algorithm (the VR of a single
+# Mouse I template never reaches the misfit < 0.10 of the new fit, so it has its own limit): a fit with
+# VR > OLD_GOODFIT_VR is accepted from OLD_GOODFIT_MIN_SIZE m/s^2 if lf_hf (slow over fast motion after
+# the S arrival, see mouse._lf_hf) is larger than OLD_GOODFIT_MIN_LFHF.
+OLD_GOODFIT_VR = 0.35
+OLD_GOODFIT_MIN_SIZE = 1.0e-5
+OLD_GOODFIT_MIN_LFHF = 0.25
+
+
+def _slow_fast(raw, count2ground, t_start_origin, t_max):
+    """lf_hf of an unprocessed trace (counts), or None if it cannot be computed."""
+    try:
+        from modules import mouse as _mnew
+        dt = raw.stats.delta
+        n = min(raw.stats.npts, int(round((t_start_origin + t_max) / dt)) + 1)
+        s_time = _mnew._s_arrival(raw)
+        if s_time is None:
+            s_time = t_start_origin + 0.5 * t_max
+        s_time = min(max(s_time, t_start_origin + 1.0), (n - 1) * dt - 20.0)
+        return _mnew._lf_hf(raw.data[:n], dt, count2ground, t_start_origin, s_time)
+    except Exception:
+        return None
+
+
+def mouseChaser(st, t_start_origin, t_min, t_max, min_size=None):
    """
    This function tries to find if the input Stream has Mouse or not, using the MouseTrap modules
    [Inputs]:
@@ -364,6 +421,9 @@ def mouseChaser(st, t_start_origin, t_min, t_max):
    """
   
    response=st[0].stats.response
+   if response.instrument_sensitivity is None:
+      config.logger.warning('Mouse check skipped for {}: the response has no overall sensitivity'.format(st[0].id))
+      return []
 
    #Find the Poles and Zeros of the Station 
    #The 1st stage has the Disp --> Vel info
@@ -381,6 +441,15 @@ def mouseChaser(st, t_start_origin, t_min, t_max):
    paz['gain'] = stage_gain
 
 
+   # conversion of the fitted mouse to m/s^2 (long-period corner of the sensor from its slowest pole)
+   count2ground = 1.0 / sensitivity
+   _ap = np.abs(np.asarray(poles, dtype=complex))
+   _ap = _ap[_ap > 1e-6]
+   tcorner = (2.0 * np.pi / _ap.min()) if len(_ap) else 120.0
+
+   # unprocessed copies for lf_hf (prepR changes the traces in place)
+   raw = {tr.get_id(): tr.copy() for tr in st}
+
    #Prepare Records (integrate and downsample to 10 Hz)
    prepR(st, t_start_origin, bitrate=10)
 
@@ -395,10 +464,23 @@ def mouseChaser(st, t_start_origin, t_min, t_max):
 
    #Run per trace (1D)
    for tr in st:
-      Mouse.fit_mouse(tr, t_min=t_min, t_max=t_max)
-      result=Mouse.exist(t_start_origin)
+      try:
+         Mouse.fit_mouse(tr, t_min=t_min, t_max=t_max)
+         result=Mouse.exist(t_start_origin)
+         size=_fitted_size(Mouse, count2ground, tcorner)
+         lf_hf=None
+         if result and min_size and size < min_size:
+            result=0          # it fits, but the mouse is too small to matter
+            if size >= OLD_GOODFIT_MIN_SIZE and Mouse.fit > OLD_GOODFIT_VR:
+               lf_hf=_slow_fast(raw[tr.get_id()], count2ground, t_start_origin, t_max)
+               result = int(lf_hf is not None and lf_hf > OLD_GOODFIT_MIN_LFHF)
+      except Exception as exc:
+         # one trace that cannot be fitted is not a detection (it used to flag the whole station)
+         config.logger.warning('Mouse check failed for {}: {} -- not flagged'.format(tr.get_id(), exc))
+         continue
 
-      config.logger.info('Mouse check for {} passed: {}'.format(tr,not bool(result)))
+      config.logger.info('Mouse check for {} passed: {} (fit {:.2f}, size {:.1e} m/s2, lf_hf {})'.format(
+         tr,not bool(result),Mouse.fit,size,'-' if lf_hf is None else '%.2f' % lf_hf))
       if result:
          trs.append(tr.get_id())
 
@@ -406,7 +488,7 @@ def mouseChaser(st, t_start_origin, t_min, t_max):
 
 
 # inversion must not be less than 120 sec
-def check(stream, t_start_origin=10, t_min=0, t_max=120, inventory=None):
+def check(stream, t_start_origin=10, t_min=0, t_max=120, inventory=None, min_size=None):
     """
     [Inputs]:
     st: obspy stream object (station traces)
@@ -425,9 +507,12 @@ def check(stream, t_start_origin=10, t_min=0, t_max=120, inventory=None):
         if inventory:
             st.attach_response(inventory)
 
-        return mouseChaser(st, t_start_origin=t_start_origin, t_min=t_min, 
-        t_max=t_max)
+        return mouseChaser(st, t_start_origin=t_start_origin, t_min=t_min,
+        t_max=t_max, min_size=_min_size(min_size))
 
-    except:
-        return [tr.get_id() for tr in st]
-
+    except Exception as exc:
+        # the original flagged every trace of the station when the check failed (a constant trace, a response
+        # without sensitivity, ...); a check that cannot run is not a detection, so it is logged and nothing is flagged
+        config.logger.warning('Mouse check failed for station %s: %s -- not flagged',
+                              stream[0].id if len(stream) else '?', exc)
+        return []

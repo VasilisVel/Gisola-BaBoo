@@ -79,7 +79,7 @@ tr:nth-child(even) {background-color: #f2f2f2;}
 
             <ul role="tablist">
                 <!--<li><a href="#info" role="tab"><i class="fa fa-gear"></i></a></li>-->
-                <li><a href="https://github.com/nikosT/Gisola" role="tab" target="_blank"><i class="fa fa-github"></i></a></li>
+                <li><a href="https://github.com/VasilisVel/Gisola-BaBoo" role="tab" target="_blank"><i class="fa fa-github"></i></a></li>
             </ul>
         </div>
 
@@ -188,7 +188,7 @@ tr:nth-child(even) {background-color: #f2f2f2;}
 
 <p><br>For further information on the methodology and how the application works:
 <ul><li>
-visit the Gisola GitHub Wiki <a href="https://www.github.com/nikosT/Gisola/wiki">here</a></li>
+visit Gisola-BaBoo on GitHub <a href="https://github.com/VasilisVel/Gisola-BaBoo">here</a></li>
 <li>refer to the paper:<br><em>"Gisola: A High-Performance Computing Application for Real-Time Moment Tensor Inversion"</em><br>by Triantafyllis et al., 2021, doi: <a href="https://doi.org/10.1785/0220210153">10.1785/0220210153</a></li></ul></p>
 
 <!--<p style="margin-bottom:150px;"></p>--><br><br><br>
@@ -305,7 +305,7 @@ var baseMaps = {
 
         //markers[0].openPopup(); //only for the first
 
-        map.setView(markers[markers.length-1].getLatLng(), 6);
+        if (markers.length) map.setView(markers[markers.length-1].getLatLng(), 6);
 
         var sidebar = L.control.sidebar('sidebar').addTo(map);
 

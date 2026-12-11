@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 
 #    Copyright (C) 2021 Triantafyllis Nikolaos
+#    Copyright (C) 2026 Velentzas Vasilis (Gisola-BaBoo modifications)
 
-#    This file is part of Gisola.
+#    This file is part of Gisola-BaBoo, which is based on Gisola.
 
 #    Gisola is free software: you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by
@@ -58,8 +59,6 @@ def emsc(filepath='emsc.txt'):
 
     filepath=os.path.join(config.outputdir, ('emsc.txt' if not config.revise else 'emsc.revise.txt'))
 
-    ball=os.path.join(config.inversiondir, config.bestinvdir,'dsretc.lst')
-
     # preferred origin
     fm=event.getFocalMechanism(config.evt)
     #fm=evt.focal_mechanisms[-1] # temp
@@ -88,9 +87,6 @@ def emsc(filepath='emsc.txt'):
     mm=list(map(lambda m: float('{:.3e}'.format(m).split('e')[0])*\
        (10**(int('{:.3e}'.format(m).split('e')[1])-base)),mm))
 
-    with open(ball,'r') as _:
-        _ball=''.join([line for line in _.readlines()])
-
     _text=('______________________________________\n\n' \
            '    {}\n' \
            '      {}\n' \
@@ -98,7 +94,7 @@ def emsc(filepath='emsc.txt'):
            '======================================\n' \
            '======= Moment Tensor Solution =======\n' \
            '======================================\n\n' \
-           'Hypocenter Solution (NOA)\n' \
+           'Hypocenter Solution\n' \
            'Origin Time :  {}\n' \
            'Lat:  {:.4f}     Lon:  {:.4f}\n' \
            'Depth (km) : {:d}\n' \
@@ -127,10 +123,11 @@ def emsc(filepath='emsc.txt'):
            'NP1:   Strike   Dip   Rake\n' \
            '        {:d}      {:d}     {:d}\n' \
            'NP2:   Strike   Dip   Rake\n' \
-           '        {:d}      {:d}     {:d}\n' \
-           '{}\n\n'
-           'Moment Tensor Solution computed using Gisola\n' \
-           'https://github.com/nikosT/Gisola' \
+           '        {:d}      {:d}     {:d}\n\n' \
+           'P axis: azm {:d} plunge {:d}\n' \
+           'T axis: azm {:d} plunge {:d}\n\n' \
+           'Moment Tensor Solution computed using Gisola-BaBoo\n' \
+           'https://github.com/VasilisVel/Gisola-BaBoo' \
            ).format(config.cfg['Citation']['Agency'].split(' - ')[0], \
                     (config.cfg['Citation']['Agency'].split(' - ') + [''])[1],
                     org.time.strftime("%Y%m%d %H:%M:%S.%f")[:-4], \
@@ -148,7 +145,9 @@ def emsc(filepath='emsc.txt'):
                     fm.moment_tensor.scalar_moment, int(fm.nodal_planes.nodal_plane_1.strike), \
                     int(fm.nodal_planes.nodal_plane_1.dip), \
                     int(fm.nodal_planes.nodal_plane_1.rake), int(fm.nodal_planes.nodal_plane_2.strike), \
-                    int(fm.nodal_planes.nodal_plane_2.dip), int(fm.nodal_planes.nodal_plane_2.rake), _ball)
+                    int(fm.nodal_planes.nodal_plane_2.dip), int(fm.nodal_planes.nodal_plane_2.rake), \
+                    int(fm.principal_axes.p_axis.azimuth), int(fm.principal_axes.p_axis.plunge), \
+                    int(fm.principal_axes.t_axis.azimuth), int(fm.principal_axes.t_axis.plunge))
 
     with open(filepath, 'w') as _:
         _.write(_text)
@@ -174,7 +173,7 @@ def text(filepath='mt.txt'):
           'Latitude: {:.4f} N\t\tLongitude: {:.4f} E\t\t' \
           'Depth: {:.1f} km\n\n').format('-'*68,'-'*29,'-'*28,'-'*22,'-'*22,\
           '-'*68, 'Hypocenter','-'*68, org.time.strftime("%Y-%m-%d %H:%M:%S.%f")[:-4],\
-          mag.mag,mag.magnitude_type,org.latitude,org.longitude,round(org.depth/1000,0))
+          mag.mag,mag.magnitude_type,org.latitude,org.longitude,org.depth/1000)
 
     # Centroid info
     _text+=('{}\n{:^68}\n{}\nCentroid Time:\t {}\t\t\tMagnitude:\t{:.1f} {}\n\n' \
@@ -182,7 +181,7 @@ def text(filepath='mt.txt'):
           'Moment: {:.3e} Nm\n\n').format('-'*68, 'Centroid','-'*68, \
           org2.time.strftime("%Y-%m-%d %H:%M:%S.%f")[:-4],\
           mag2.mag,mag2.magnitude_type,org2.latitude, org2.longitude,\
-          int(round(org2.depth/1000,0)), fm.moment_tensor.scalar_moment)
+          org2.depth/1000, fm.moment_tensor.scalar_moment)
 
     _text+=('{}\nNP1 --\tStrike:\t\t{:d}\t\tDip:\t\t{:d}\t\tRake:\t\t{:d}\n\n' \
     'NP2 --\tStrike:\t\t{:d}\t\tDip:\t\t{:d}\t\tRake:\t\t{:d}\n\n').format('-'*68, \
@@ -319,12 +318,21 @@ def atlas(filepath='map.png'):
     org=[org for org in config.evt.origins if \
     org.resource_id==fm.moment_tensor.derived_origin_id][0]
 
-    width=degrees2kilometers(org.quality.maximum_distance)*2*1000+10000 # ofset of 10km
+    # the map must reach the farthest station of all, also the unused ones (a revision that removes
+    # stations lowers the maximum distance of the origin; the removed stations would fall outside the map)
+    _max_dist = org.quality.maximum_distance
+    try:
+        _dists = [float(_c['attrib']['{custom}distance']) for _c in fm.extra.components.value.values()]
+        _max_dist = max(_max_dist, kilometers2degrees(max(_dists)))
+    except Exception:
+        pass
 
-    parallels = [round(org.latitude,2), round((org.latitude-org.quality.maximum_distance/2),2),
-                 round((org.latitude+org.quality.maximum_distance/2),2)]
-    meridians = [round(org.longitude,2), round((org.longitude-org.quality.maximum_distance/2),2),
-                 round((org.longitude+org.quality.maximum_distance/2),2)]
+    width=degrees2kilometers(_max_dist)*2*1000+10000 # ofset of 10km
+
+    parallels = [round(org.latitude,2), round((org.latitude-_max_dist/2),2),
+                 round((org.latitude+_max_dist/2),2)]
+    meridians = [round(org.longitude,2), round((org.longitude-_max_dist/2),2),
+                 round((org.longitude+_max_dist/2),2)]
 
     fig = plt.figure(figsize=(15,15))
 
@@ -431,7 +439,7 @@ def streams(st=None, filepath='streams.png'):
         axs=np.array([axs], dtype=object)
 
     # set title (first row, second column)
-    axs[0,1].annotate('Displacement data in meters', xy=(0.5, 2.1),
+    axs[0,1].annotate('Velocity data in m/s', xy=(0.5, 2.1),
                           xycoords='axes fraction',
                           fontsize=13,
                           horizontalalignment='center',
@@ -605,8 +613,8 @@ def top(solutionspath=None, tl=None, filepath='top.png'):
     # get all solutions with best's depth
     solutions=list(filter(lambda x: x if x[3]==best[3] else None,solutions))
 
-    x = [sol[1] for sol in solutions]
-    y = [sol[2] for sol in solutions]
+    x = [sol[2] for sol in solutions]   # East (grid column 2)
+    y = [sol[1] for sol in solutions]   # North (grid column 1)
     time = [sol[4]*dt for sol in solutions]
     corr = [sol[5] for sol in solutions]
     dc = [sol[7] for sol in solutions]
@@ -741,8 +749,8 @@ def northeast(solutionspath=None, tl=None, filepath='northeast.png'):
 
     for i in range(2):
         # get all solutions with best's depth
-        _solutions=list(filter(lambda x: x if x[i+1]==best[i+1] else None,solutions))
-        x[i] = [sol[1-i+1] for sol in _solutions]
+        _solutions=list(filter(lambda x: x if x[2-i]==best[2-i] else None,solutions))
+        x[i] = [sol[i+1] for sol in _solutions]
         depth[i] = [sol[3] for sol in _solutions]
         time[i] = [sol[4]*dt for sol in _solutions]
         corr[i] = [sol[5] for sol in _solutions]
@@ -881,7 +889,7 @@ def time(correlationspath=None, filepath='time.png'):
     # creates figure
     fig, ax = plt.subplots(figsize=(15,15))
 
-    fig.suptitle('Time correlation plot for best position x,y: {:.1f},{:.1f} km'.format(best[1],best[2]), fontsize=13)
+    fig.suptitle('Time correlation plot for best position X North, Y East: {:.1f},{:.1f} km'.format(best[1],best[2]), fontsize=13)
     # creates a grid on the (main) plot
     ax.grid()
 

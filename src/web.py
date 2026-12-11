@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 
 #    Copyright (C) 2021 Triantafyllis Nikolaos
+#    Copyright (C) 2026 Velentzas Vasilis (Gisola-BaBoo modifications)
 
-#    This file is part of Gisola.
+#    This file is part of Gisola-BaBoo, which is based on Gisola.
 
 #    Gisola is free software: you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by
@@ -18,7 +19,7 @@
 #    You should have received a copy of the GNU General Public License
 #    along with Gisola.  If not, see <https://www.gnu.org/licenses/>.
 
-import os, shutil, glob
+import os, re, shutil, glob
 from obspy import UTCDateTime, read_events
 from obspy.geodetics.base import degrees2kilometers
 from jinja2 import Template
@@ -225,6 +226,19 @@ def commandRenderHome(cfg=None,year=None):
     except:
         pass
 
+def _whole_percents(values):
+    """Decomposition percentages as integers whose absolute values add up to 100
+    (largest remainder rounding); the signs of CLVD and ISO are kept."""
+    _total = sum(abs(v) for v in values)
+    if not _total:
+        return [0] * len(values)
+    _exact = [abs(v) * 100.0 / _total for v in values]
+    _whole = [int(v) for v in _exact]
+    for i in sorted(range(len(values)), key=lambda i: _whole[i] - _exact[i])[:100 - sum(_whole)]:
+        _whole[i] += 1
+    return [-n if v < 0 else n for n, v in zip(_whole, values)]
+
+
 def renderEvent():
 
     fm=event.getFocalMechanism(config.evt)
@@ -238,11 +252,13 @@ def renderEvent():
     # Inversion type of THIS solution, from its QuakeML: 'general' = full moment
     # tensor (ISO shown), 'zero trace' = deviatoric (ISO = N/A). Not a new geobox
     # check, which would use the centroid instead of the catalog location.
-    if fm.moment_tensor.inversion_type == 'general':
-        inversion_type = 'ISO'
-        iso_display_value = '{:.2f}'.format(fm.moment_tensor.iso * 100)
+    _mt = fm.moment_tensor
+    if _mt.inversion_type == 'general':
+        inversion_type = 'Full MT'
+        dc_value, clvd_value, iso_display_value = _whole_percents([_mt.double_couple, _mt.clvd, _mt.iso])
     else:
-        inversion_type = 'DEV'
+        inversion_type = 'Deviatoric MT'
+        dc_value, clvd_value = _whole_percents([_mt.double_couple, _mt.clvd])
         iso_display_value = 'N/A'
 
     # Read file content and create template object
@@ -266,6 +282,8 @@ def renderEvent():
     if len(_frqs_parts) == 2:
         _frqs_parts = [_frqs_parts[0], _frqs_parts[0], _frqs_parts[1], _frqs_parts[1]]
     _frqs_str = str(_frqs_parts)[1:-1]   # e.g. "'0.05', '0.20', '0.05', '0.20'"
+    # only fmin and fmax (repeated above): there is no taper to show
+    _tapered = not (_frqs_parts[0] == _frqs_parts[1] and _frqs_parts[2] == _frqs_parts[3])
 
     # Render HTML Template String
     out = template.render(home=os.path.join('..','..','..'),
@@ -274,6 +292,7 @@ def renderEvent():
                           website=config.cfg['Citation']['Website'],
                           quakeml='event.xml',
                           txt='mt.txt' if org2.evaluation_status=='preliminary' else 'mt.revise.txt',
+                          logfile='log' if org2.evaluation_status=='preliminary' else 'log.revised',
                           emsc='emsc.txt' if org2.evaluation_status=='preliminary' else 'emsc.revise.txt',
                           beachball='plots/beachball.png' if org2.evaluation_status=='preliminary' else 'plots/beachball.revise.png',
                           atlas='plots/map.png' if org2.evaluation_status=='preliminary' else 'plots/map.revise.png',
@@ -294,11 +313,11 @@ def renderEvent():
                           evt_status=fm.evaluation_status,
                           inversion_type=inversion_type,
                           corr='{:.2f}'.format(float(fm.moment_tensor.extra['correlation'].value)),
-                          dc='{:.2f}'.format(fm.moment_tensor.double_couple*100),
+                          dc=dc_value,
                           min_sin='{:.3e}'.format(float(fm.moment_tensor.extra['min_singular'].value)),
                           max_sin='{:.3e}'.format(float(fm.moment_tensor.extra['max_singular'].value)),
                           var='{:.2f}'.format(fm.moment_tensor.variance),
-                          clvd='{:.2f}'.format(fm.moment_tensor.clvd*100),
+                          clvd=clvd_value,
                           con_num='{:.2f}'.format(float(fm.moment_tensor.extra['condition_number'].value)),
                           quality=fm.moment_tensor.extra['quality'].value,
                           iso=iso_display_value,
@@ -316,6 +335,7 @@ def renderEvent():
                           max_dist='{:.1f}'.format(degrees2kilometers(org2.quality.maximum_distance)),
                           stations=stations,
                           frqs=_frqs_str,
+                          tapered=_tapered,
                           nodals=fm.nodal_planes,
                           axes=fm.principal_axes,
                           mrr='{:.3e}'.format(fm.moment_tensor.tensor.m_rr),
@@ -329,6 +349,45 @@ def renderEvent():
     # output html year
     with open(os.path.join(config.outputdir, 'index.html'), 'w') as f:
         f.write(out)
+
+MAP_ICON = 'https://raw.githubusercontent.com/VasilisVel/Gisola-BaBoo/main/src/web/templates/map.png'
+REPO = 'https://github.com/VasilisVel/Gisola-BaBoo'
+
+
+def _email_results(fm):
+    """Solution summary of the e-mail: the best solution and, if the bootstrap ran, the ensemble statistics."""
+    _p1, _p2 = fm.nodal_planes.nodal_plane_1, fm.nodal_planes.nodal_plane_2
+    _style = "font-family:'Montserrat',sans-serif;font-size:14px;color:#333333;"
+    _cell = 'padding:3px 12px;text-align:center;'
+    _rows = ''
+    _file = os.path.join(config.outputdir, 'bootstrap_results.revise.dat' if config.revise else 'bootstrap_results.dat')
+    if os.path.exists(_file):
+        with open(_file, encoding='utf-8') as _:
+            for _line in _:
+                _m = re.match(r'^(M0|Mw|DC|CLVD|ISO)\b[^:]*:\s*(\S+)\s+68%:\s*\[(.+?)\]\s+95%:\s*\[(.+?)\]', _line)
+                if _m:
+                    _rows += '<tr><td style="{0}text-align:left;font-weight:bold;">{1}</td><td style="{0}">{2}</td><td style="{0}">{3}</td><td style="{0}">{4}</td></tr>'.format(
+                        _cell, _line.split(':')[0].strip(), *_m.groups()[1:])
+    _table = ''
+    if _rows:
+        _table = '<table style="margin:20px auto 0 auto;border-collapse:collapse;{}"><tr><th></th><th style="{}">Mean</th><th style="{}">68% interval</th><th style="{}">95% interval</th></tr>{}</table>'.format(
+            _style, _cell, _cell, _cell, _rows)
+    return _table + '<p style="text-align:center;{}">Best solution: VR {:.0f}% | NP1 {:.0f}/{:.0f}/{:.0f} | NP2 {:.0f}/{:.0f}/{:.0f} (strike/dip/rake)</p>'.format(
+        _style, fm.moment_tensor.variance_reduction, _p1.strike, _p1.dip, _p1.rake, _p2.strike, _p2.dip, _p2.rake)
+
+
+def _email_html(fm, subject):
+    _page = os.path.join(config.cfg['Notification']['Email']['HostSite'], os.path.relpath(config.outputdir, config.cfg['WorkDir']))
+    _home = os.path.dirname(os.path.dirname(os.path.dirname(_page)))
+    return """<html><body>
+<h4 style="margin: 0px; color: #000000; line-height: 140%; text-align: center; word-wrap: break-word; font-weight: normal; font-family: 'Montserrat',sans-serif; font-size: 22px;">{subject}<br><br>
+<a href="{home}" target="_self" style="display: inline-block; padding: 0px 20px; text-decoration: none; color: #3AAEE0; font-size: 12px; line-height: 16.8px; vertical-align: middle;"><img src="{icon}" alt="Map" title="Map" width="32"><br>Map</a>
+<a href="{page}" target="_self" style="box-sizing: border-box; display: inline-block; font-family: 'Montserrat',sans-serif; text-decoration: none; text-align: center; color: #FFFFFF; background-color: #3AAEE0; border-radius: 4px; padding: 10px 20px; font-size: 14px; line-height: 16.8px; vertical-align: middle;">More Info</a></h4>
+{results}
+<table style="font-family:'Montserrat',sans-serif;" role="presentation" cellpadding="0" cellspacing="0" width="100%" border="0"><tbody><tr><td style="padding:20px;" align="left">
+<div style="color: #7d7d7d; line-height: 140%; text-align: center; word-wrap: break-word;"><p style="font-size: 14px; line-height: 140%;"><span style="font-size: 12px; line-height: 16.8px;">&#127215; {year} Gisola-BaBoo - More info <a href="{repo}" target="_self">{repo}</a></span></p></div>
+</td></tr></tbody></table></body></html>""".format(subject=subject, home=_home, page=_page, icon=MAP_ICON, results=_email_results(fm), year=UTCDateTime().now().year, repo=REPO)
+
 
 def email():
 
@@ -350,11 +409,11 @@ def email():
                  '{:.4f}'.format(org2.longitude), \
                  '{:d}'.format(int(round(org2.depth/1000,0))),\
                   fm.moment_tensor.extra['quality'].value, \
-                  'Gisola2')
+                  'Gisola-BaBoo')
 
 
 
-    html = """<html><body><h4 style="margin: 0px; color: #000000; line-height: 140%; text-align: center; word-wrap: break-word; font-weight: normal; font-family: 'Montserrat',sans-serif; font-size: 22px;">{}<br><br><a href="{}" target="_self"><span style="display:block;padding:10px 20px;line-height:120%;"><span style="font-size: 14px; line-height: 16.8px;"><img src="https://raw.githubusercontent.com/nikosT/Gisola/main/material/icons/map.png" alt="Map" title="Map" width="32"></span></span></a><a href="{}" target="_self" style="box-sizing: border-box;display: inline-block;font-family:'Montserrat',sans-serif;text-decoration: none;-webkit-text-size-adjust: none;text-align: center;color: #FFFFFF; background-color: #3AAEE0; border-radius: 4px; -webkit-border-radius: 4px; -moz-border-radius: 4px; width:auto; max-width:100%; overflow-wrap: break-word; word-break: break-word; word-wrap:break-word; mso-border-alt: none;"><span style="display:block;padding:10px 20px;line-height:120%;"><span style="font-size: 14px; line-height: 16.8px;">More Info</span></span></a></h4><br><br><br><br><br><br><table width="100%" cellpadding="0" cellspacing="0" border="0"> <tr> <td style="padding-right: 0px;padding-left: 0px;" align="center"> <a href="https://github.com/nikosT/Gisola" target="_self"> <img align="center" border="0" src="https://raw.githubusercontent.com/nikosT/Gisola/main/gisola.png" alt="Image" title="Gisola" style="outline: none;text-decoration: none;-ms-interpolation-mode: bicubic;clear: both;display: inline-block !important;border: none;height: auto;float: none;width: 28%;max-width: 246.4px;" width="246.4"/> </a> </td> </tr></table> </td> </tr> </tbody></table><table style="font-family:'Montserrat',sans-serif;" role="presentation" cellpadding="0" cellspacing="0" width="100%" border="0"> <tbody> <tr> <td style="overflow-wrap:break-word;word-break:break-word;padding:20px;font-family:'Montserrat',sans-serif;" align="left"> <div style="color: #7d7d7d; line-height: 140%; text-align: center; word-wrap: break-word;"> <p style="font-size: 14px; line-height: 140%;"><span style="font-size: 12px; line-height: 16.8px;">🄯 {} Gisola - More info <a href="https://github.com/nikosT/Gisola" target="_self">https://github.com/nikosT/Gisola</a><br /></span></p> </div> </td> </tr> </tbody></table></body></html>""".format(msg["Subject"], os.path.dirname(os.path.dirname(os.path.dirname(os.path.join(config.cfg['Notification']['Email']['HostSite'],os.path.relpath(config.outputdir, config.cfg['WorkDir']))))), os.path.join(config.cfg['Notification']['Email']['HostSite'],os.path.relpath(config.outputdir, config.cfg['WorkDir'])),UTCDateTime().now().year)
+    html = _email_html(fm, msg["Subject"])
 
     # Turn these into plain/html MIMEText objects
     # Add HTML/plain-text parts to MIMEMultipart message

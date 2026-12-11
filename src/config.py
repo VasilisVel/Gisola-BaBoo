@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 
 #    Copyright (C) 2021 Triantafyllis Nikolaos
+#    Copyright (C) 2026 Velentzas Vasilis (Gisola-BaBoo modifications)
 
-#    This file is part of Gisola.
+#    This file is part of Gisola-BaBoo, which is based on Gisola.
 
 #    Gisola is free software: you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by
@@ -34,6 +35,14 @@ import numpy as np
 # RandomSeed of the configuration file (set by the main program): None = the random numbers differ
 # from run to run (default); a whole number makes the runs repeatable
 random_seed = None
+
+
+class UnitList(list):
+    """List of unit names whose membership test ignores the case: the lists below are in upper
+    case, but some data centres write the units of the metadata in lower case (INGV: 'm/s')."""
+    def __contains__(self, item):
+        return str(item).upper() in (u.upper() for u in self)
+
 
 def rng(*parts):
     """Random number generator of the clipping check and of the bootstrap. Returns None when RandomSeed
@@ -128,13 +137,13 @@ def init(evnt, _cfg):
     mag=event.getMagnitude(evnt, org)
 
     # broadband
-    vel_types=['M/S', 'M/SEC', 'NM/S', 'NM/SEC', 'CM/S', 'CM/SEC', 'MM/S', 'MM/SEC']
+    vel_types=UnitList(['M/S', 'M/SEC', 'NM/S', 'NM/SEC', 'CM/S', 'CM/SEC', 'MM/S', 'MM/SEC'])
 
     # strong motion
-    acc_types=['M/S**2', 'M/(S**2)', 'M/SEC**2', 'M/(SEC**2)', 'M/S/S', \
+    acc_types=UnitList(['M/S**2', 'M/(S**2)', 'M/SEC**2', 'M/(SEC**2)', 'M/S/S', \
     'NM/S**2', 'NM/(S**2)', 'NM/SEC**2', 'NM/(SEC**2)', 'CM/S**2', \
     'CM/(S**2)', 'CM/SEC**2', 'CM/(SEC**2)', 'MM/S**2', 'MM/(S**2)', \
-    'MM/SEC**2', 'MM/(SEC**2)']
+    'MM/SEC**2', 'MM/(SEC**2)'])
 
     st=Stream() # init
 
@@ -192,7 +201,8 @@ def init(evnt, _cfg):
         with open(cfg['Inventory']['WhiteList']['Filepath'], 'r') as _:
            lines= _.readlines()
 
-        magPriority=max(rules(mag.mag, cfg['Inventory']['WhiteList']['Rules']))
+        _wl_rules=rules(mag.mag, cfg['Inventory']['WhiteList']['Rules'])
+        magPriority=max(_wl_rules) if _wl_rules else None # None: the event is skipped
 
         whiteList=[]
         blackList=[]
@@ -206,7 +216,7 @@ def init(evnt, _cfg):
                 if priority==0:
                     blackList.append([net,sta])
 
-                elif priority >= magPriority:
+                elif magPriority is not None and priority >= magPriority:
                     whiteList.append([net,sta,priority])
 
 def dump(dictionary):

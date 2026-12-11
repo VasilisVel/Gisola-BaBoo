@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+
+#    Copyright (C) 2026 Velentzas Vasilis
+#    Method and original MATLAB code: Jiří Zahradník (2026), Charles University, Prague
+#    Python port: Velentzas Vasilis
+
+#    This file is part of Gisola-BaBoo, which is based on Gisola.
+#    It is free software: you can redistribute it and/or modify it under the terms
+#    of the GNU General Public License as published by the Free Software Foundation,
+#    either version 3 of the License, or any later version. It is distributed
+#    WITHOUT ANY WARRANTY. See <https://www.gnu.org/licenses/>.
+
 """
 mouse.py — Real-record fling-step (mouse) characterisation and detection.
 
@@ -36,7 +47,7 @@ PUBLIC API
 ──────────────────────────────────────────────────────────────────────────────
 
     check(stream, t_start_origin, t_min, t_max, inventory=None,
-          misfit_threshold=0.50, amplitude_threshold=0.20)
+          amplitude_threshold=0.20)
         Pipeline entry point — same signature as mouse2.check().
         Returns a list of trace IDs that are flagged as mouse-contaminated.
 
@@ -65,6 +76,12 @@ try:
 except ImportError:
     _HAS_CONFIG = False
 
+# threadpoolctl is used to run the 2-D search with one BLAS thread (see check())
+try:
+    from threadpoolctl import threadpool_limits as _threadpool_limits
+except ImportError:
+    _threadpool_limits = None
+
 # scipy is preferred for the step response (identical to MATLAB's step()).
 # If it is not installed the module falls back to the built-in pure-NumPy
 # partial-fraction implementation which gives the same numerical result for
@@ -75,6 +92,12 @@ try:
     _HAS_SCIPY = True
 except ImportError:
     _HAS_SCIPY = False
+
+# band-pass filters of lf_hf (see _lf_hf); without scipy lf_hf is None and the extra rule is not used
+try:
+    from scipy.signal import butter as _butter, sosfiltfilt as _sosfiltfilt
+except ImportError:
+    _butter = _sosfiltfilt = None
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -137,11 +160,43 @@ def _step_response_pfrac(zeros, poles, gain, t):
     return np.real(y)
 
 
+def _reference_gain(zeros, poles):
+    """
+    Gain that makes the response of the sensor equal to 1 at 1 Hz.
+
+    The synthetic mice are normalised by their peak (_build_synthetic_mice), so the
+    absolute gain of the sensor has no effect on them. With the real gain (e.g. 5e20 for
+    an instrument with 11 poles and 6 zeros) the step response computed by scipy overflows
+    and the synthetic mice become NaN, so no mouse can be found at that station. A gain
+    that gives a response of order 1 avoids it. Falls back to 1.0 if it cannot be computed.
+    """
+    try:
+        s = 2j * np.pi
+        z = np.asarray(zeros, dtype=complex)
+        p = np.asarray(poles, dtype=complex)
+        log_h = np.sum(np.log(np.abs(s - z))) - np.sum(np.log(np.abs(s - p)))
+        g = float(np.exp(-log_h))
+        return g if np.isfinite(g) and g > 0 else 1.0
+    except Exception:
+        return 1.0
+
+
 def _step_response(zeros, poles, gain, t):
-    """Compute step response; use scipy when available, fall back to pfrac."""
+    """
+    Step response of the sensor (the *gain* argument is not used, see _reference_gain);
+    scipy when available, and the exact partial-fraction formula if scipy fails or gives
+    a result that is not finite.
+    """
+    g = _reference_gain(zeros, poles)
+    y = None
     if _HAS_SCIPY:
-        return _step_response_scipy(zeros, poles, gain, t)
-    return _step_response_pfrac(zeros, poles, gain, t)
+        try:
+            y = _step_response_scipy(zeros, poles, g, t)
+        except Exception:
+            y = None
+    if y is None or not np.all(np.isfinite(y)):
+        y = _step_response_pfrac(zeros, poles, g, t)
+    return y
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -323,7 +378,7 @@ def _vectorised_2d_search(D1, D2, d):
 
 def _invert_component(comp_data, mouse1, mouse2, dt,
                        pwavetime, endtime, timlim, perctaper=0.05,
-                       _grid_density=50, _dtype=np.float64):
+                       _grid_density=50, _dtype=np.float64, decimate=1, refine=False):
     """
     Fit Mouse I and Mouse II to a single integrated displacement component.
 
@@ -344,10 +399,20 @@ def _invert_component(comp_data, mouse1, mouse2, dt,
         50 reproduces the MATLAB algorithm exactly (101 shifts, ~0.4 s spacing).
         25 halves the grid to 51 shifts, giving ~4× speedup with negligible
         loss of detection accuracy — used by the pipeline check().
+    decimate : int, default 1
+        The record is demeaned, integrated and normalised at its own sampling rate and then every
+        decimate-th sample of the integrated record is kept (the integral is smooth, so nothing is
+        aliased). mouse1 and mouse2 must have been built for the interval dt*decimate; the peak (and so the
+        size) is that of the full-rate integrated record.
+    refine : bool, default False
+        After the coarse grid, search every sample around the best pair of shifts (+- one grid step):
+        a finer onset (0.1 s at 10 Hz); the misfit can only decrease.
     _dtype : numpy dtype, default np.float64
         Floating-point type for shift matrices and the BLAS multiply.
-        np.float32 gives an additional ~2× BLAS speedup and is sufficient
-        for binary detection (misfit threshold 0.5) — used by check().
+        check() also uses np.float64: with np.float32 the cancellation in the
+        determinant of the 2x2 normal equations gave NaN for a few percent of
+        the traces (a NaN misfit means "no mouse"), and the saving is only
+        about a millisecond per trace.
 
     Returns dict: shift1, shift2, coef1, coef2, misfit, iter_no, peak
     """
@@ -364,6 +429,9 @@ def _invert_component(comp_data, mouse1, mouse2, dt,
         return {'shift1': 0, 'shift2': 0, 'coef1': 0.0, 'coef2': 0.0,
                 'misfit': 1.0, 'iter_no': 1, 'peak': peak}
     y_int /= peak
+    if decimate > 1:
+        y_int = y_int[::decimate]
+        dt = dt * decimate
 
     # 4. Trim taper ends
     # MATLAB: d = dataobs(taperlen : numpo-taperlen)  [1-based, inclusive]
@@ -387,6 +455,24 @@ def _invert_component(comp_data, mouse1, mouse2, dt,
 
     flat_idx   = int(np.argmin(misfit_grid))
     idx1, idx2 = np.unravel_index(flat_idx, misfit_grid.shape)
+    if refine and loopstep > 1:
+        s1, s2 = int(loopvals[idx1]), int(loopvals[idx2])
+        loc1 = np.arange(max(-isetlim, s1 - loopstep), min(isetlim, s1 + loopstep) + 1, dtype=int)
+        loc2 = np.arange(max(-isetlim, s2 - loopstep), min(isetlim, s2 + loopstep) + 1, dtype=int)
+        F1 = _build_shift_matrix(mouse1, loc1, numpo, taperlen).astype(_dtype)
+        F2 = _build_shift_matrix(mouse2, loc2, numpo, taperlen).astype(_dtype)
+        fc1, fc2, fmis = _vectorised_2d_search(F1, F2, d)
+        k1, k2 = np.unravel_index(int(np.argmin(fmis)), fmis.shape)
+        if fmis[k1, k2] < misfit_grid[idx1, idx2]:
+            return {
+                'shift1':   int(loc1[k1]),
+                'shift2':   int(loc2[k2]),
+                'coef1':    float(fc1[k1, k2]),
+                'coef2':    float(fc2[k1, k2]),
+                'misfit':   float(fmis[k1, k2]),
+                'iter_no':  int(idx1 * len(loopvals) + idx2 + 1),
+                'peak':     peak,
+            }
 
     # iter_no: 1-based counter matching MATLAB's variable j (outer-loop-major)
     n2      = len(loopvals)
@@ -514,13 +600,188 @@ def _paz_from_response(response):
 # PUBLIC: PIPELINE-COMPATIBLE CHECK FUNCTION
 # ══════════════════════════════════════════════════════════════════════════════
 
-def check(stream, t_start_origin=10, t_min=0, t_max=120, inventory=None,
-          misfit_threshold=0.50, amplitude_threshold=0.20):
+def _s_arrival(tr, vs=3.5):
     """
-    Pipeline entry point -- same call signature as mouse2.check().
+    Estimated S arrival of a trace, in seconds from the start of the trace:
+    (origin time - trace start) + hypocentral distance / vs.
 
-    A trace is flagged when:
-        misfit < misfit_threshold   AND   max(|coef1|, |coef2|) > amplitude_threshold
+    The event origin comes from config.org and the station coordinates from
+    config.inv (both exist in the pipeline workers). Returns None if anything is
+    missing, and check() then uses the middle of the analysis window as before.
+    """
+    try:
+        from obspy.geodetics import gps2dist_azimuth
+        org = config.org
+        c = config.inv.get_coordinates(tr.id, tr.stats.starttime)
+        dist = gps2dist_azimuth(org.latitude, org.longitude,
+                                c['latitude'], c['longitude'])[0] / 1000.0
+        depth = (org.depth or 0.0) / 1000.0
+        hypo = float(np.sqrt(dist ** 2 + depth ** 2))
+        return float(org.time - tr.stats.starttime) + hypo / vs
+    except Exception:
+        return None
+
+
+# When is a fitted mouse removed? misfit says how well the mouse shape explains the record (lower = better);
+# size is the step in input acceleration of the fitted mouse in m/s^2 (the "valmax" of the MATLAB code: peak
+# of the integrated record x count2ground x 4 pi^2 / Tcorner^2). A trace is removed when its largest
+# coefficient is above 0.2 and ONE of the rules of its magnitude class holds: misfit below the first number
+# and size at least the second. Large earthquakes need stricter rules, because their own slow ground motion
+# looks like a mouse. The values were chosen by eye on Greek events (2012-2025) and checked on 50 further
+# random events of 2014-2024.
+LARGE_MAGNITUDE = 5.45                    # events of M 5.5 and above (catalogue magnitude)
+MOUSE_RULES = ((0.55, 2.0e-6),            # a mouse
+               (0.75, 3.0e-4))            # a very big disturbance may fit less well
+MOUSE_RULES_LARGE = ((0.10, 1.5e-5),
+                     (0.30, 6.0e-5))
+
+
+def _magnitude():
+    """Catalogue magnitude of the event of the pipeline, or None."""
+    try:
+        import event
+        return float(event.getMagnitude(config.evt, config.org).mag)
+    except Exception:
+        return None
+
+
+def _rules(magnitude=None, min_size=None):
+    """
+    The (misfit limit, minimum size) pairs for an event of this magnitude (None: the magnitude of the
+    pipeline event; if there is none, the rules of the smaller events). min_size, used for tests only,
+    replaces the size of the first rule; 0 = no size limit.
+    """
+    if magnitude is None:
+        magnitude = _magnitude()
+    rules = MOUSE_RULES_LARGE if magnitude is not None and magnitude >= LARGE_MAGNITUDE else MOUSE_RULES
+    if min_size is not None:
+        rules = ((rules[0][0], float(min_size)),) + rules[1:]
+    return rules
+
+
+def _lf_hf(data, dt, count2ground, pwavetime, s_time):
+    """
+    Slow-to-fast ratio of the record: RMS of the ground velocity at 0.01-0.1 Hz over its RMS at
+    0.5-8 Hz (zero-phase 4th-order band-pass), from 5 s before the S arrival to the end of the
+    analysed record. data: counts, the same samples as the fit. None if it cannot be computed.
+    """
+    try:
+        data = np.asarray(data, dtype=np.float64)
+        fs = 1.0 / dt
+        hi = min(8.0, 0.45 * fs)
+        if hi <= 0.6:
+            return None
+        n_noise = max(int(round((pwavetime - 0.1 * pwavetime) / dt)), 1)
+        v = (data - data[:n_noise].mean()) * count2ground
+        post = np.arange(v.size) * dt >= s_time - 5.0
+        if post.sum() < 10:
+            return None
+        lf = _sosfiltfilt(_butter(4, [0.01, 0.1], 'bandpass', fs=fs, output='sos'), v)
+        hf = _sosfiltfilt(_butter(4, [0.5, hi], 'bandpass', fs=fs, output='sos'), v)
+        r_hf = float(np.sqrt(np.mean(hf[post] ** 2)))
+        if r_hf <= 0.0:
+            return None
+        return float(np.sqrt(np.mean(lf[post] ** 2))) / r_hf
+    except Exception:
+        return None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GARBAGE: slow records without an earthquake (a category of its own, not a mouse)
+# ══════════════════════════════════════════════════════════════════════════════
+# Records that hold slow motion (0.01-0.1 Hz) but hardly any earthquake in the high band: mostly far or noisy
+# stations. They fit the mouse templates only by chance and, in the inversion, the slow noise is read as signal.
+# A trace is garbage when all three hold:
+#       hf_snr < GARBAGE_HF_SNR          the earthquake hardly stands out of the noise
+#       lf_hf  > GARBAGE_LF_HF           much slow motion compared with the shaking (see _lf_hf)
+#       peak velocity < GARBAGE_PGV      a weak record
+# hf_snr = RMS of the 0.5-8 Hz velocity from 5 s before S to the end of the window, over the RMS of the same band in the
+# pre-event noise (the first 0.9 * t_start_origin seconds).
+GARBAGE_CHECK = True            # check() also flags the garbage traces; check(garbage=False) flags the mice only
+GARBAGE_HF_SNR = 15.0
+GARBAGE_LF_HF = 0.25
+GARBAGE_PGV = 3.0e-4            # peak velocity, m/s (counts / sensitivity)
+
+
+def _garbage_features(data, dt, count2ground, pwavetime, s_time, endtime):
+    """hf_snr, peak velocity (m/s) and lf_hf of one trace (counts), or None if they cannot be computed."""
+    if _butter is None:
+        return None
+    data = np.asarray(data, dtype=np.float64)
+    fs = 1.0 / dt
+    hi = min(8.0, 0.45 * fs)
+    if hi <= 0.6:
+        return None
+    n_noise = max(int(round((pwavetime - 0.1 * pwavetime) / dt)), 1)
+    v = (data - data[:n_noise].mean()) * count2ground
+    t = np.arange(v.size) * dt
+    hf = _sosfiltfilt(_butter(4, [0.5, hi], 'bandpass', fs=fs, output='sos'), v)
+    post = (t >= s_time - 5.0) & (t <= endtime)
+    noise = t < 0.9 * pwavetime
+    if post.sum() < 10 or noise.sum() < 10:
+        return None
+    r_noise = float(np.sqrt(np.mean(hf[noise] ** 2)))
+    r_post = float(np.sqrt(np.mean(hf[post] ** 2)))
+    n_sig = int(round(endtime / dt)) + 1
+    return {'hf_snr': r_post / r_noise if r_noise > 0 else float('nan'),
+            'pgv': float(np.abs(v[t <= endtime]).max()),
+            'lf_hf': _lf_hf(data[:n_sig], dt, count2ground, pwavetime, s_time)}
+
+
+def _is_garbage(f):
+    """The garbage rule on the features of _garbage_features()."""
+    if f is None or f['lf_hf'] is None or not np.isfinite(f['lf_hf']):
+        return False
+    return bool(np.isfinite(f['hf_snr']) and f['hf_snr'] < GARBAGE_HF_SNR and
+                f['lf_hf'] > GARBAGE_LF_HF and f['pgv'] < GARBAGE_PGV)
+
+
+def garbage_check(stream, t_start_origin=10, t_min=0, t_max=120, inventory=None, vs=3.5):
+    """
+    Trace IDs of the stream that the garbage rule flags (see GARBAGE_*), whether or not the mouse check flags them.
+    A trace for which the features cannot be computed is not flagged (logged); nothing here raises.
+    """
+    out = []
+    try:
+        st = stream.copy()
+        if inventory:
+            st.attach_response(inventory)
+        for tr in st:
+            try:
+                zeros, poles, gain, c2g, tc = _paz_from_response(tr.stats.response)
+                dt = tr.stats.delta
+                endtime = min(t_start_origin + t_max, (tr.stats.npts - 1) * dt)
+                s = _s_arrival(tr, vs)
+                if s is None:
+                    swavetime = t_start_origin + 0.5 * (t_max - t_start_origin)
+                else:
+                    swavetime = min(max(s, t_start_origin + 1.0), endtime - 20.0)
+                f = _garbage_features(tr.data, dt, c2g, t_start_origin, swavetime, endtime)
+                if _is_garbage(f):
+                    out.append(tr.get_id())
+                    if _HAS_CONFIG:
+                        config.logger.info('Garbage check DETECTED for %s: hf_snr=%.1f lf_hf=%.2f peak velocity=%.1e m/s',
+                                           tr.get_id(), f['hf_snr'], f['lf_hf'], f['pgv'])
+            except Exception as exc:
+                if _HAS_CONFIG:
+                    config.logger.warning('Garbage check failed for %s: %s -- not flagged', tr.get_id(), exc)
+    except Exception as exc:
+        if _HAS_CONFIG:
+            config.logger.warning('garbage_check() failed: %s -- nothing flagged', exc)
+        return []
+    return out
+
+
+def check(stream, t_start_origin=10, t_min=0, t_max=120, inventory=None,
+          amplitude_threshold=0.20, vs=3.5, min_size=None, garbage=None, magnitude=None):
+    """
+    Pipeline entry point -- same call as mouse2.check().
+
+    A trace is flagged as a mouse when max(|coef1|, |coef2|) > amplitude_threshold and one of the rules
+    for the magnitude of the event holds (MOUSE_RULES, MOUSE_RULES_LARGE):
+        M < 5.5 :  misfit < 0.55 and size >= 2e-6 m/s^2,   or  misfit < 0.75 and size >= 3e-4
+        M >= 5.5:  misfit < 0.10 and size >= 1.5e-5,       or  misfit < 0.30 and size >= 6e-5
+    It is also flagged when the garbage rule holds (garbage_check()).
 
     Parameters
     ----------
@@ -528,75 +789,137 @@ def check(stream, t_start_origin=10, t_min=0, t_max=120, inventory=None,
     t_start_origin      : float, seconds of pre-event record (~P-arrival time)
     t_min, t_max        : float, analysis window (s from trace start)
     inventory           : obspy.core.inventory.Inventory, optional
-    misfit_threshold    : float (default 0.5)
     amplitude_threshold : float (default 0.2)
+    vs                  : float, S velocity (km/s) used to estimate the S arrival of
+                          each station (default 3.5). The search for the mouse is
+                          centred on this time (+- 20 s), as in the MATLAB code.
+    min_size            : float, m/s^2, for tests: replaces the size of the first rule (0 = no size limit)
+    garbage             : bool (default GARBAGE_CHECK) -- also flag the slow records without earthquake
+                          (garbage_check(), a category of its own); False flags the mice only
+    magnitude           : float, default the magnitude of the pipeline event
 
     Returns
     -------
-    list of str -- trace IDs flagged as mouse-contaminated
+    list of str -- trace IDs flagged as mouse-contaminated (and, if garbage, the garbage traces)
     """
     try:
+        rules = _rules(magnitude, min_size)
         st = stream.copy()
         if inventory:
             st.attach_response(inventory)
-        return _run_check(st, t_start_origin, t_min, t_max,
-                          misfit_threshold, amplitude_threshold)
+        # The search is a small matrix product per trace. check() runs in the
+        # workers of a process pool, and with many BLAS threads in every worker
+        # the product is hundreds of times slower (oversubscription). One BLAS
+        # thread, only inside this call; the previous limit is restored afterwards.
+        if _threadpool_limits is not None:
+            with _threadpool_limits(limits=1):
+                flagged = _run_check(st, t_start_origin, t_min, t_max,
+                                     rules, amplitude_threshold, vs)
+        else:
+            flagged = _run_check(st, t_start_origin, t_min, t_max,
+                                 rules, amplitude_threshold, vs)
+        if GARBAGE_CHECK if garbage is None else garbage:
+            flagged = flagged + [i for i in garbage_check(stream, t_start_origin, t_min, t_max, inventory, vs)
+                                 if i not in flagged]
+        return flagged
     except Exception as exc:
         if _HAS_CONFIG:
             config.logger.warning('mouse.check() failed globally: %s', exc)
         return [tr.get_id() for tr in stream]
 
 
+# The fit works on the integrated record at about DECIMATE_TO_HZ (the integral is smooth, so keeping every
+# q-th sample loses nothing that matters: the size does not depend on the sampling rate) and refines the
+# onsets around the best pair of the coarse grid to one decimated sample (0.1 s). DECIMATE_TO_HZ = 0 or None: full rate.
+DECIMATE_TO_HZ = 10.0
+REFINE_ONSETS = True
+
+# Optional band-pass of the raw record before the integration, as the old detector does (mouse2.prepR: the mean of the pre-event noise, then a
+# causal 4-corner band-pass 0.005-8 Hz, then the integration). None = no filter (the default). mouse_compare.py --prefilter sets it to (0.005, 8.0) to
+# compare the two detectors with the same pre-processing. With the filter the new detector misses most real mice (the filter distorts their slow shape).
+PREFILTER = None
+
+
+def _prefiltered(data, dt, pwavetime):
+    """data (counts) as the fit takes it: unchanged, or with the mean of the pre-event noise removed and the PREFILTER band-pass applied."""
+    if not PREFILTER:
+        return data
+    from obspy.signal.filter import bandpass as _obspy_bandpass
+    x = np.asarray(data, dtype=np.float64)
+    x = x - x[:max(1, int(round(0.9 * pwavetime / dt)))].mean()
+    return _obspy_bandpass(x, PREFILTER[0], PREFILTER[1], 1.0 / dt, corners=4, zerophase=False)
+
+
+def _fit_trace(tr, t_start_origin, t_max, vs=3.5, cache=None):
+    """
+    Fit of one trace as in the pipeline check: returns a dict with the fit result `res`, the S time used, the
+    size in m/s^2, max |coefficient|, count2ground and the number of samples used. `cache` is a dict that is
+    reused between the components of a station (the synthetic mice).
+    """
+    if cache is None:
+        cache = {}
+    zeros, poles, gain, count2ground, instTcorner = _paz_from_response(tr.stats.response)
+    dt = tr.stats.delta
+
+    # Only analyse up to the end of the requested window, not the full trace (a trace may be much longer
+    # than t_max, e.g. 500 s): the mouse only needs to be detected within [0, t_start_origin + t_max].
+    full_endtime = (tr.stats.npts - 1) * dt
+    endtime      = min(t_start_origin + t_max, full_endtime)
+    n_sig        = round(endtime / dt) + 1
+
+    pwavetime = t_start_origin
+    timlim    = 20.0  # fixed at MATLAB default; sufficient for detection
+    # The search window is centred on the S arrival of this station (a mouse starts with the strong shaking).
+    # Without coordinates or event, the middle of the window is used, as before.
+    _s = _s_arrival(tr, vs)
+    if _s is None:
+        swavetime = t_start_origin + 0.5 * (t_max - t_start_origin)
+    else:
+        swavetime = min(max(_s, pwavetime + 1.0), endtime - timlim)
+
+    # decimation of the integrated record (see DECIMATE_TO_HZ)
+    q = 1
+    if DECIMATE_TO_HZ and 1.0 / dt >= 2.0 * DECIMATE_TO_HZ:
+        q = max(1, int(round(1.0 / dt / DECIMATE_TO_HZ)))
+    dt_fit      = dt * q
+    n_fit       = (n_sig - 1) // q + 1
+    endtime_fit = (n_fit - 1) * dt_fit
+
+    # Build synthetic mice once per unique response (all components of the same station share the same PAZ).
+    key = (tuple(np.round(np.concatenate([poles.real, poles.imag]), 6)),
+           round(gain, 2), round(endtime_fit, 4), round(swavetime, 3), round(dt_fit, 6))
+    if key not in cache:
+        cache[key] = _build_synthetic_mice(zeros, poles, gain, dt_fit, endtime_fit, swavetime)
+    mouse1, mouse2 = cache[key]
+
+    res = _invert_component(_prefiltered(tr.data[:n_sig], dt, pwavetime), mouse1, mouse2, dt, pwavetime, endtime_fit, timlim,
+                            _grid_density=25, _dtype=np.float64, decimate=q, refine=REFINE_ONSETS)
+    max_amp = max(abs(res['coef1']), abs(res['coef2']))
+    # size of the fitted mouse in m/s^2 (as "valmax" in the MATLAB code)
+    size = max_amp * res['peak'] * count2ground * 4.0 * np.pi ** 2 / instTcorner ** 2
+    return {'res': res, 'S': swavetime, 'size': size, 'max_amp': max_amp, 'count2ground': count2ground,
+            'n_sig': n_sig, 'dt': dt, 'pwavetime': pwavetime}
+
+
 def _run_check(st, t_start_origin, t_min, t_max,
-               misfit_threshold, amplitude_threshold):
+               rules, amplitude_threshold, vs=3.5):
     """Internal: run per-trace mouse detection on a prepared stream."""
     flagged    = []
     _mice_cache = {}   # reuse synthetic mice across components of the same station
 
     for tr in st:
         try:
-            zeros, poles, gain, count2ground, instTcorner = \
-                _paz_from_response(tr.stats.response)
+            fit = _fit_trace(tr, t_start_origin, t_max, vs, _mice_cache)
+            res, size, max_amp, swavetime = fit['res'], fit['size'], fit['max_amp'], fit['S']
 
-            dt = tr.stats.delta
-
-            # Only analyse up to the end of the requested window, not the full
-            # trace.  Traces in the pipeline may be much longer than t_max
-            # (e.g. 500 s), but the mouse only needs to be detected within
-            # [0, t_start_origin + t_max].  Capping endtime here gives a ~6×
-            # reduction in both shift-matrix cost and the 2-D BLAS search.
-            full_endtime = (tr.stats.npts - 1) * dt
-            endtime      = min(t_start_origin + t_max, full_endtime)
-            n_use        = round(endtime / dt) + 1
-
-            pwavetime = t_start_origin
-            swavetime = t_start_origin + 0.5 * (t_max - t_start_origin)
-            timlim    = 20.0  # fixed at MATLAB default; sufficient for detection
-
-            # Build synthetic mice once per unique response (all components of
-            # the same station share the same PAZ, so cache keyed on poles+gain).
-            _cache_key = (tuple(np.round(np.concatenate([poles.real, poles.imag]), 6)),
-                          round(gain, 2), round(endtime, 4))
-            if _cache_key not in _mice_cache:
-                _mice_cache[_cache_key] = _build_synthetic_mice(
-                    zeros, poles, gain, dt, endtime, swavetime)
-            mouse1, mouse2 = _mice_cache[_cache_key]
-
-            # Invert directly (bypass characterize() to avoid rebuilding mice)
-            n_sig = round(endtime / dt) + 1
-            res   = _invert_component(
-                tr.data[:n_sig], mouse1, mouse2, dt, pwavetime, endtime, timlim,
-                _grid_density=25, _dtype=np.float32)
-
-            max_amp  = max(abs(res['coef1']), abs(res['coef2']))
-            detected = (res['misfit'] < misfit_threshold and
-                        max_amp > amplitude_threshold)
+            detected = max_amp > amplitude_threshold and \
+                any(res['misfit'] < misfit and size >= min_size for misfit, min_size in rules)
 
             if _HAS_CONFIG:
                 config.logger.info(
-                    'Mouse check %s for %s: misfit=%.3f amp=%.3f',
+                    'Mouse check %s for %s: misfit=%.3f amp=%.3f size=%.1e m/s2 (S at %.0f s)',
                     'DETECTED' if detected else 'OK',
-                    tr.get_id(), res['misfit'], max_amp)
+                    tr.get_id(), res['misfit'], max_amp, size, swavetime)
 
             if detected:
                 flagged.append(tr.get_id())

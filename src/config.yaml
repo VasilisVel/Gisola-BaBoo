@@ -99,10 +99,10 @@ Stream:
 
   # Mouse-detection algorithm when 'mouse' is listed in Modules above.
   #   1  —  Vackář (2015): 1-D search on synthetic waveforms (mouse2.py), the
-  #         original Gisola method. Default.
+  #         original Gisola method.
   #   2  —  Zahradník (2026): 2-D grid search on integrated real records.
-  #         Fits both Mouse-I and Mouse-II simultaneously.
-  MouseAlgorithm: 1
+  #         Fits both Mouse-I and Mouse-II simultaneously. Default.
+  MouseAlgorithm: 2
 
 # The Watcher Service monitors FDSNWS-event
 # for new events and triggers the auto MT procedure
@@ -212,6 +212,7 @@ Bootstrap:
   Enabled: true             # false = no bootstrap
   Iterations: 1000           # number of iterations (sets of station weights)
   KeepFraction: 0        # top fraction of all (grid point, time shift) pairs kept per iteration; 0 = only the best one
+  SourceTypePlot: hudson    # source-type diagram on the results page: hudson or lune
   # Grid points searched (space only; all time shifts are always searched). The first that applies is used:
   # CentroidBox if one of its rules matches the magnitude, then CentroidBoxVR, then the full grid.
   CentroidBoxVR: 0.7        # grid points with VR >= this fraction x VRmax (bounding box); null = not used
@@ -238,8 +239,8 @@ Notification:
 
 # Apply your citation for the results generation
 Citation:
-  Agency: National Observatory of Athens - Institute of Geodynamics
-  Website: http://bbnet.gein.noa.gr
+  Agency: Your Agency
+  Website: http://example.org
   Quality: B4 # choose threshold to view starting from A1 to D4
   Logo: web/logo.png
   Author: Gisola-BaBoo

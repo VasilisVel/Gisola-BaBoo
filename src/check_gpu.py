@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+
+#    Copyright (C) 2026 Velentzas Vasilis
+
+#    This file is part of Gisola-BaBoo, which is based on Gisola.
+#    It is free software: you can redistribute it and/or modify it under the terms
+#    of the GNU General Public License as published by the Free Software Foundation,
+#    either version 3 of the License, or any later version. It is distributed
+#    WITHOUT ANY WARRANTY. See <https://www.gnu.org/licenses/>.
+
 """
 check_gpu.py — check that Numba can use the NVIDIA GPU.
 
