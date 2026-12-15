@@ -630,7 +630,7 @@ def _s_arrival(tr, vs=3.5):
 # looks like a mouse. The values were chosen by eye on Greek events (2012-2025) and checked on 50 further
 # random events of 2014-2024.
 LARGE_MAGNITUDE = 5.45                    # events of M 5.5 and above (catalogue magnitude)
-MOUSE_RULES = ((0.55, 2.0e-6),            # a mouse
+MOUSE_RULES = ((0.55, 5.0e-7),            # a mouse
                (0.75, 3.0e-4))            # a very big disturbance may fit less well
 MOUSE_RULES_LARGE = ((0.10, 1.5e-5),
                      (0.30, 6.0e-5))
@@ -779,7 +779,7 @@ def check(stream, t_start_origin=10, t_min=0, t_max=120, inventory=None,
 
     A trace is flagged as a mouse when max(|coef1|, |coef2|) > amplitude_threshold and one of the rules
     for the magnitude of the event holds (MOUSE_RULES, MOUSE_RULES_LARGE):
-        M < 5.5 :  misfit < 0.55 and size >= 2e-6 m/s^2,   or  misfit < 0.75 and size >= 3e-4
+        M < 5.5 :  misfit < 0.55 and size >= 5e-7 m/s^2,   or  misfit < 0.75 and size >= 3e-4
         M >= 5.5:  misfit < 0.10 and size >= 1.5e-5,       or  misfit < 0.30 and size >= 6e-5
     It is also flagged when the garbage rule holds (garbage_check()).
 
