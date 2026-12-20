@@ -56,7 +56,7 @@ def PPSDcoverage(trace, inventory, low_freq=0.01, high_freq=0.2, threshold=70):
     thershold: percentage inside the (Peterson, 1993)
     """
     # calculate the PPSD
-    ppsd = PPSD(trace.stats, metadata=inventory)
+    ppsd = PPSD(trace.stats, metadata=inventory, ppsd_length=600.0)
     ppsd.add(trace)
     #ppsd.plot(show_mode=True, period_lim=(0.01, 50), show_coverage=True, show_histogram=True)
 

@@ -3645,7 +3645,9 @@ def exportResults():
 
     if mt.variance >= 0.6 and mt.data_used[0].station_count > 4:
         quality = 'A'
-    elif (mt.variance >= 0.4 and mt.variance < 0.6 and
+    # B: 4 or more stations with VR >= 0.4 (5+ stations with VR >= 0.6 are A above, so this
+    # now gives B to 4 stations with VR >= 0.6; the old rule stopped at 0.6 and gave them D)
+    elif (mt.variance >= 0.4 and
           mt.data_used[0].station_count >= 4) or (mt.variance >= 0.7 and
           (mt.data_used[0].station_count == 2 or mt.data_used[0].station_count == 3)):
         quality = 'B'
