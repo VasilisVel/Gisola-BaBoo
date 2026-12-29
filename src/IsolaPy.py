@@ -2984,6 +2984,22 @@ def _make_bootstrap_figures(**ctx):
         fn()
 
 
+def _kill_pool(ex):
+    """Stop a process pool whose manager thread died (a rare Python 3.9 race: 'dictionary changed size
+    during iteration'): terminate the idle workers so that neither the pool nor the interpreter exit
+    waits for them forever."""
+    try:
+        for _p in list(getattr(ex, '_processes', {}).values()):
+            try: _p.terminate()
+            except Exception: pass
+        ex.shutdown(wait=False)
+    except Exception:
+        pass
+
+
+_POOL_TIMEOUT = 300      # s without any finished plot job = the pool is considered hung
+
+
 def _run_fig_task(fn):
     """Worker entry point: run one figure task, return its wall time.
     Module-level so the ProcessPoolExecutor can pickle it."""
@@ -3008,10 +3024,10 @@ def _run_figures_parallel(tasks):
     try:
         ctx = multiprocessing.get_context('fork')
         n_workers = max(1, min(len(tasks), config.n_cores()))
-        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers,
-                                                    mp_context=ctx) as ex:
+        ex = concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx)
+        try:
             futs = {ex.submit(_run_fig_task, fn): fn for fn in tasks}
-            for fut in concurrent.futures.as_completed(futs):
+            for fut in concurrent.futures.as_completed(futs, timeout=_POOL_TIMEOUT):
                 fn = futs[fut]
                 try:
                     times[name(fn)] = fut.result()
@@ -3020,6 +3036,11 @@ def _run_figures_parallel(tasks):
                     raise
                 except Exception as _e:
                     config.logger.warning('Plot task %s failed in worker: %s', name(fn), _e)
+        except BaseException:
+            _kill_pool(ex)
+            raise
+        else:
+            ex.shutdown(wait=True)
     except Exception as _e:
         config.logger.warning('Parallel plotting interrupted (%s) - running the '
                               'remaining %d task(s) sequentially', _e, len(pending))
