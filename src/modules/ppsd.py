@@ -19,7 +19,7 @@
 #    You should have received a copy of the GNU General Public License
 #    along with Gisola.  If not, see <https://www.gnu.org/licenses/>.
 
-import os, inspect, timeit, sys, numpy as np
+import os, inspect, timeit, sys, warnings, numpy as np
 from obspy import read
 from obspy.signal import PPSD
 from obspy.core.inventory.inventory import read_inventory
@@ -33,6 +33,10 @@ sys.path.insert(0, parentdir)
 import config
 
 
+class PPSDNoData(Exception):
+    """PPSD could not be computed for the trace (e.g. no response in the metadata)."""
+
+
 # inversion must not be less than 120 sec
 def check(trace, threshold=70):
 
@@ -43,6 +47,10 @@ def check(trace, threshold=70):
         result=PPSDcoverage(trace, inventory, threshold=threshold)
         config.logger.info('PPSD check for {} passed: {}'.format(trace,result))
         return result
+    except PPSDNoData:
+        config.logger.warning('PPSD check for {}: PPSD could not be computed (missing response in the metadata?), '
+                              'trace removed'.format(trace.get_id()))
+        return False
     except:
         config.logger.exception('PPSD check error occurred for {}'.format(trace.get_id()))
         return False  
@@ -56,8 +64,12 @@ def PPSDcoverage(trace, inventory, low_freq=0.01, high_freq=0.2, threshold=70):
     thershold: percentage inside the (Peterson, 1993)
     """
     # calculate the PPSD
-    ppsd = PPSD(trace.stats, metadata=inventory, ppsd_length=600.0)
-    ppsd.add(trace)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')   # ObsPy repeats one warning per time segment
+        ppsd = PPSD(trace.stats, metadata=inventory, ppsd_length=600.0)
+        added = ppsd.add(trace)
+    if not added:
+        raise PPSDNoData()
     #ppsd.plot(show_mode=True, period_lim=(0.01, 50), show_coverage=True, show_histogram=True)
 
     # set options for numpy
